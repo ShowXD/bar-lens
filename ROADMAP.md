@@ -4,7 +4,7 @@
 
 更新日期：2026-12-23
 
-- **目標**：通過 Phase 1 開工條件。
+- **目標**：開始 Phase 1。
 - **已完成**：可行性查證；五份規劃文件已通過審查。Phase 1 計畫原則上已同意。
 - **尚未開始**：所有專案程式碼與測試。
 - **已確認的決定**：
@@ -14,12 +14,11 @@
   - Browser Companion 是選用元件，在 Phase 2 之後開始。
   - 五種狀態分開管理。
   - Repository 公開之前必須確認開源授權。
-- **阻礙**：開發機尚無法建置。2026-12-23 的檢查結果：
-  - Rust 1.100.1（`x86_64-pc-windows-msvc`）可執行。
-  - 編譯最小的 Rust 程式失敗：``linker `link.exe` not found``。
-  - Visual Studio 18 Community 與 Build Tools 2022 都沒有 MSVC 工具，也找不到 Windows SDK。
-- **遠端 Repository**：預定為 `ShowXD/bar-lens`，初期設為 Private。2026-12-23 以 ShowXD 帳號查詢時尚不存在，本機也沒有設定 remote。
-- **下一步**：建立 Private Repository 並設定 remote；安裝「使用 C++ 的桌面開發」工作負載並通過[開工條件](#開工條件)。兩者都完成後，才建立 issue 與開發分支。
+- **建置環境**：已通過[開工條件](#開工條件)，2026-12-23 驗證：
+  - Rust 1.100.1（`x86_64-pc-windows-msvc`）、MSVC 14.44.35207、Windows SDK 10.0.26100.0。
+  - 最小的 Rust 程式，以及呼叫 `user32` 與 `dwmapi` 的程式，都能編譯並執行。
+- **遠端 Repository**：`ShowXD/bar-lens` 已建立且未公開，`origin` 與 `main` 的上游已設定並驗證可用。
+- **下一步**：確認 issue 內容與分支名稱，再開始 Phase 1。
 
 ## 階段總覽
 
@@ -62,8 +61,8 @@
 全部通過後，才建立 issue 與開發分支：
 
 - [x] Rust：`rustc` 與 `cargo` 可執行，target 為 `x86_64-pc-windows-msvc`。
-- [ ] MSVC Linker：能編譯並執行最小的 Rust 程式。
-- [ ] Windows SDK：能編譯並執行呼叫 Win32 API 的最小程式。
+- [x] MSVC Linker：能編譯並執行最小的 Rust 程式。
+- [x] Windows SDK：能編譯並執行呼叫 Win32 API 的最小程式。
 
 ### 範圍
 
