@@ -1,0 +1,356 @@
+# BarLens 架構
+
+本文件記錄技術決定與依據。專案尚無程式碼，以下是設計，不代表已實作。
+
+## 證據分類
+
+| 標示 | 意義 |
+| --- | --- |
+| `[文件]` | 官方文件明確記載 |
+| `[實測]` | 在本專案的測試環境直接觀察到，只對該環境成立 |
+| `[推論]` | 由文件、實測或第三方原始碼推導，尚未直接驗證 |
+| `[未驗證]` | 假設或待查事項，不可當成設計前提 |
+
+第三方專案的做法只能證明「有人這樣做」，因此歸為 `[推論]`。
+
+## 測試環境
+
+| 代號 | 環境 | 日期 |
+| --- | --- | --- |
+| E1 | Windows 11 Pro 26H2，build 26300.10251，三螢幕，工作列視窗的 DPI 值均為 96，圖示置中，Widgets 按鈕關閉 | 2026-12-23 |
+
+**E1 的結果不能推廣到其他 Windows 11 版本。** 每支援一個版本，都要在該版本重新執行 [ROADMAP.md](ROADMAP.md#驗收標準) 的檢查，並在此新增一列。
+
+## 核心架構決定
+
+### 1. 兩種 Host，一套抽象
+
+兩種小工具對視窗的需求不同：
+
+- 走勢圖適合當工作列的子視窗，由工作列帶動 z-order、移動與隱藏。
+- DWM Thumbnail 的來源與目的地都必須是 top-level window，否則回傳 `E_INVALIDARG`。目的地還必須屬於呼叫的程序，或是桌面視窗。`[文件]` [DwmRegisterThumbnail](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/nf-dwmapi-dwmregisterthumbnail)
+
+這是 API 的正式契約，不是等待修正的相容性問題。因此 BarLens 從一開始就設計兩種 Host：
+
+| | Embedded Host | Overlay Host |
+| --- | --- | --- |
+| 視窗 | `Shell_TrayWnd` 的子視窗 | 屬於 BarLens 的 top-level popup |
+| z-order | 隨工作列 `[推論]` | 需自行維持；點擊工作列時可能被蓋住 `[推論]` |
+| 自動隱藏、全螢幕 | 隨工作列隱藏 `[推論]` | 需自行偵測並隱藏 |
+| DWM Thumbnail | 依文件不支援 | 依文件支援 |
+| 預定用途 | Market | Live Preview |
+
+即使某個版本的子視窗碰巧能註冊 thumbnail，也不能依賴這個結果，因為它違反文件契約。
+
+### 2. Widget 不知道自己在哪種視窗裡
+
+Widget 只宣告需求，由 Widget Host 層選擇 Host。以下是介面草案，實際簽章在實作時決定：
+
+```rust
+/// Widget 宣告的需求。
+enum HostRequirement {
+    /// 任一種 Host 都能顯示，優先使用 Embedded。
+    AnySurface,
+    /// 需要系統合成的即時縮圖，只有 Overlay 能滿足。
+    LiveThumbnail,
+}
+
+trait WidgetHost {
+    /// 可用的尺寸、DPI 與主題。
+    fn environment(&self) -> HostEnvironment;
+    /// 顯示 Widget 繪製完成的畫面。
+    fn present(&mut self, frame: &Frame) -> Result<()>;
+    /// 支援時回傳不透明的縮圖插槽；Embedded Host 一律回傳 None。
+    fn thumbnail_slot(&mut self) -> Option<&mut ThumbnailSlot>;
+    fn set_visible(&mut self, is_visible: bool);
+}
+```
+
+- `HWND`、視窗類別與 `SetParent` 都不會出現在 Widget 看得到的介面。
+- 位置由 Taskbar Layout 計算，再交給 Host。Widget 只收到可用尺寸。
+- 靠左或靠右定位只影響 Taskbar Layout，Host 與 Widget 都不需要修改。見 [定位](#定位)。
+- Host 重建後會重新提供環境，Widget 保留自己的資料並重畫。
+- 兩種 Host 都有實際用途，這個抽象不是為了假想的擴充而存在。
+
+Phase 1 只實作 Embedded Host；Overlay 只存在於 DWM 測試程式。共同 trait 在 Phase 2 有第二個實作時才定案，但 Phase 1 就必須遵守上述的耦合限制。
+
+### 3. 控制視窗獨立於元件視窗
+
+`TaskbarCreated` 只廣播給 top-level window `[文件]`（[The Taskbar](https://learn.microsoft.com/en-us/windows/win32/shell/taskbar)），而子視窗會在父視窗銷毀前先被銷毀 `[文件]`（[Window Features](https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features)）。所以元件視窗無法負責自己的復原。
+
+程式以一個隱藏的 top-level 控制視窗接收系統訊息、持有狀態，並在 Explorer 重啟後重建 Host。message-only window 收不到廣播，不能用。
+
+### 4. BarLens Desktop 獨立運作
+
+BarLens Desktop 是 Rust 原生應用程式。瀏覽器擴充功能是選用的附加元件，未安裝、未連線或版本不符時，Market 與 Live Preview 的既有功能都必須照常運作。設計見 [Browser Companion](#browser-companion選用)。
+
+### 5. 五種狀態分開管理
+
+以下狀態各自獨立更新，不得合併成單一的「狀態」列舉，也不得由其中一種直接推定另一種：
+
+| 狀態 | 回答的問題 | 範圍 | 值（草案） |
+| --- | --- | --- | --- |
+| ConnectionStatus | 通訊管道是否正常？ | 每個連線：各行情 Provider、Browser Companion | 未連線、連線中、已連線、重連中 |
+| MarketDataFreshness | 手上的行情有多新？ | 每個商品 | 無資料、最新、過期 |
+| MarketSessionStatus | 市場現在是否交易？ | 每個商品的交易時段 | 未開盤、交易中、已收盤、休市、未知 |
+| MarketProviderStatus | 供應商是否能提供服務？ | 每個行情 Provider；方案權限依商品類別判斷 | 可用、服務中斷、金鑰無效、方案不支援、超過速率限制、未知 |
+| PreviewSourceStatus | Live Preview 的來源能否顯示？ | 每個預覽來源 | 未選擇、可用、已最小化、已關閉、無法預覽 |
+
+- 是否收到 heartbeat 只影響 ConnectionStatus；是否收到行情只影響 MarketDataFreshness。已連線但沒有行情是合理的組合。
+- 金鑰、方案權限、速率限制與供應商服務異常只影響 MarketProviderStatus，不寫入 ConnectionStatus。
+- 判斷資料是否過期時會參考交易時段：收盤後沒有新資料不算過期。成交稀少的商品也可能長時間沒有成交，門檻待真實資料測試後決定。
+- MarketSessionStatus 由交易時段模型與交易日曆決定，不由有無行情推測。日曆不可用時為「未知」。
+- 只有畫面層會組合這些狀態，規則見 [DESIGN.md](DESIGN.md#狀態呈現)。
+- 模擬資料是 Provider 的屬性，不是狀態。
+
+## 模組
+
+```text
+Widget（Market、Live Preview）
+        │ HostRequirement、Frame
+Widget Host ── Widget Lifecycle
+        │
+Embedded Host / Overlay Host ── Taskbar Layout
+        │
+Windows Platform（唯一含 unsafe 的層）
+```
+
+| 模組 | 責任 |
+| --- | --- |
+| Windows Platform | 視窗、DPI、主題、工作列尋找、UI Automation、DWM 的安全封裝 |
+| Taskbar Layout | 純函式：由工作列與按鈕的矩形計算可用區域，可單元測試 |
+| Widget Host | 選擇、建立與重建 Host |
+| Widget Lifecycle | 啟用、暫停、更新頻率、資源釋放 |
+| Graphics Rendering | Direct2D 與 DirectWrite 繪圖 |
+| Market Data Providers | 連線、補齊歷史、合併、重連 |
+| Live Window Preview | 來源視窗的選擇、裁切與生命週期 |
+| Companion Bridge（選用） | 與 Browser Companion 的 IPC、驗證與訊息檢查 |
+| Configuration、Logging | 設定與日誌；日誌不得含憑證 |
+
+這是責任劃分，不代表每項都要拆成一個 crate。Phase 1 是單一 crate 加上少數模組。
+
+## 執行緒模型
+
+| 執行緒 | 工作 | 限制 |
+| --- | --- | --- |
+| UI thread | 視窗、訊息迴圈、繪圖 | 不得阻塞 |
+| UI Automation worker | 量測工作列按鈕與通知區 | 以 `COINIT_MULTITHREADED` 初始化 COM，不擁有任何視窗 |
+| 網路 runtime（Phase 3） | REST、WebSocket、SSE | 只以訊息把結果交給 UI thread |
+
+- 微軟建議，client 若可能與自己的 UI 互動，就在獨立的執行緒呼叫 UI Automation。該執行緒應是 MTA，而且不擁有視窗。`[文件]` [Understanding Threading Issues](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-threading)
+- UI Automation 的物件在 worker 內建立、使用與釋放，並在釋放之後才呼叫 `CoUninitialize`。只有純數值的矩形會離開該執行緒。
+- 跨程序的父子視窗在技術上合法，但會隱含連結雙方執行緒的輸入佇列，後果不易掌控。[Raymond Chen](https://devblogs.microsoft.com/oldnewthing/?p=4683) 因此 BarLens 的 UI thread 卡住時，工作列也可能受影響 `[推論]`，實際程度由 Phase 1 的阻塞測試確認。
+
+## 工作列整合
+
+### 掛載順序
+
+1. 建立視窗時帶 `WS_EX_NOACTIVATE`、`WS_EX_TOOLWINDOW`、`WS_EX_LAYERED`。
+2. 呼叫 `SetParent` 前先清除 `WS_POPUP` 並設定 `WS_CHILD`，因為 `SetParent` 不會自行修改這兩個樣式。`[文件]` [SetParent](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setparent)
+3. 呼叫後以 `GetParent` 確認結果。原父視窗是桌面時，`SetParent` 的回傳值不能單獨用來判斷成敗 `[推論]`。
+
+`Shell_TrayWnd` 這個類別名稱以及把它當父視窗的做法，都不是公開契約。TrafficMonitor 與 ComposeWindowsTaskBar 採用相同做法，表示不需要 DLL Injection 也能做到 `[推論]`。
+
+### DPI
+
+DPI 值與 DPI Awareness Context 是兩回事，必須分別驗證：
+
+| | DPI 值 | DPI Awareness Context |
+| --- | --- | --- |
+| 意義 | 目前的縮放數值，例如 96、120、144 | 視窗如何回應縮放，例如 System、Per-Monitor V2 |
+| 讀取方式 | `GetDpiForWindow` | `GetWindowDpiAwarenessContext`，再用 `AreDpiAwarenessContextsEqual` 比較 |
+| 出錯時的現象 | 尺寸或位置錯誤 | 模糊，或座標被系統虛擬化 |
+
+兩個視窗的 DPI 值相同，不代表 awareness context 相同。E1 只讀過 DPI 值（96），**沒有讀過工作列的 awareness context** `[未驗證]`。
+
+父子視窗分屬不同程序且 awareness 模式不同時，`SetParent` 會強制重設子視窗程序的模式。`[文件]` [SetParent](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setparent) 所以程式會以 manifest 宣告 Per-Monitor V2，並在 `SetParent` 前後各記錄一次兩個視窗的兩種數值。記錄格式見 [ROADMAP.md](ROADMAP.md#dpi-紀錄)。
+
+### 定位
+
+E1 的觀察 `[實測]`：
+
+| 項目 | 結果 |
+| --- | --- |
+| 主工作列 | `Shell_TrayWnd`，1920×48；有 `TrayNotifyWnd`，左緣 x=1697 |
+| 主工作列空間 | 最後一個工作列按鈕右緣 x=1335，與通知區相距 362 px |
+| 副工作列 | `Shell_SecondaryTrayWnd`；UI Automation 中沒有看到 `TrayNotifyWnd` |
+| `Start` 視窗 | 存在但不可見 |
+| 開始按鈕 | 兩次讀取之間位置改變，不能只量測一次 |
+
+- 工作列按鈕沒有各自的 `HWND`，需透過 UI Automation 取得位置 `[推論]`。
+- UI Automation 的類別名稱（例如 `Taskbar.TaskListButtonAutomationPeer`）未公開，可能隨版本改變。
+- 安全條件是「不重疊任何已知按鈕」。無法確認時就隱藏元件。
+
+Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，因此從 Phase 1 起遵守：
+
+- 位置只由 Taskbar Layout 決定，其他模組不得假設元件在右側。
+- Layout 的輸入是工作列與所有已知按鈕的矩形，而不只是通知區左緣，日後才能計算左側空間。
+- Phase 1 不提供定位選項，也不預留設定欄位；選項在 Phase 4 加入。
+
+工作列圖示靠左時，左側可能沒有空間；Widgets 按鈕也可能占用左側。這些情況的處理方式在 Phase 4 決定。
+
+### 繪圖
+
+- Windows 8 起，子視窗支援 `WS_EX_LAYERED`。`[文件]` [Extended Window Styles](https://learn.microsoft.com/en-us/windows/win32/winmsg/extended-window-styles)
+- Phase 1 用 Direct2D 畫到 32-bit 點陣圖，再以 `UpdateLayeredWindow` 顯示，不需要常駐的 swap chain。
+- DirectComposition 也能綁定同程序的子視窗，是效能不足時的備案。`[文件]` [CreateTargetForHwnd](https://learn.microsoft.com/en-us/windows/win32/api/dcomp/nf-dcomp-idcompositiondevice-createtargetforhwnd)
+- 在工作列上能否正確呈現透明效果 `[未驗證]`。
+
+## Live Preview
+
+- 使用 Overlay Host 與 DWM Thumbnail。`rcSource` 可指定來源區域，`fSourceClientAreaOnly` 可只取工作區。`[文件]` [DWM_THUMBNAIL_PROPERTIES](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ns-dwmapi-dwm_thumbnail_properties)
+- 來源最小化、被遮蔽，或受內容保護時的畫面 `[未驗證]`。不嘗試繞過內容保護。
+- 先用可持續更新的本機測試視窗確認 API 行為，再測試 YouTube，避免把瀏覽器的節流或內容保護誤認為 DWM 的限制。
+- Windows Graphics Capture 是備案。移除擷取邊框需要使用者同意，並在 package manifest 宣告 `graphicsCaptureWithoutBorder`。`[文件]` [IsBorderRequired](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired) 未封裝的 Portable EXE 因此可能無法移除邊框 `[推論]`。
+
+## Browser Companion（選用）
+
+BarLens Browser Companion 是瀏覽器擴充功能，使用 TypeScript 與 Manifest V3，初期支援 Chrome 與 Edge。它在 Live Preview POC（Phase 2）完成後才開始，不屬於 Phase 1。
+
+它的目的是補足 Desktop 從視窗外部看不到的資訊，例如使用者選了哪個分頁、播放狀態，以及回到指定分頁。DWM Thumbnail 顯示的是整個瀏覽器視窗，切換分頁後畫面就會跟著改變 `[推論]`。
+
+### 溝通架構
+
+```text
+擴充功能（service worker）
+   │ Native Messaging（stdio）
+Native host（瀏覽器啟動的獨立程序）
+   │ 本機 IPC（預定為 named pipe）
+BarLens Desktop
+```
+
+- 瀏覽器會以獨立程序啟動 native host，並以標準輸入與輸出溝通。`[文件]` [Chrome Native Messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging) 所以擴充功能不能直接連到已在執行的 BarLens Desktop，需要 native host 轉送 `[推論]`。
+- Native host 只做驗證與轉送，不含業務邏輯。它是獨立執行檔還是 BarLens 的另一種啟動模式，由 POC 決定。
+- 單一訊息上限：native host 到瀏覽器為 1 MB，瀏覽器到 native host 為 64 MiB。`[文件]` 同上
+- Content script 不能直接使用 Native Messaging，必須經由 service worker。`[文件]` 同上
+- Chrome 與 Edge 各自使用不同的登錄位置註冊 native host，可以註冊在 `HKEY_CURRENT_USER`。`[文件]` [Edge Native Messaging](https://learn.microsoft.com/en-us/microsoft-edge/extensions/developer-guide/native-messaging) BarLens 只在使用者啟用此功能時寫入目前使用者的登錄，停用時移除。
+- 若改用其他本機 IPC，必須先證明能滿足下方所有安全要求。
+
+這條管道只傳遞控制命令與狀態。**影音資料的傳輸方式尚未決定，也不假設 Native Messaging 適合傳送影格**，由 POC 驗證。`tabCapture` 是候選之一，它只有在使用者操作擴充功能後才能啟動。`[文件]` [tabCapture](https://developer.chrome.com/docs/extensions/reference/api/tabCapture)
+
+### 安全要求
+
+#### 權限最小化
+
+- 必要權限只有 `nativeMessaging` 與 `activeTab`；增加任何權限都要記錄理由。
+- 需要持續存取網站時，使用 `optional_host_permissions`，在使用者啟用該網站時才要求。
+- 不要求 `<all_urls>`、`cookies`、`history` 或 `webRequest`。
+- `tabCapture` 只有在 POC 證明需要，且影音傳輸方式定案後才能加入。
+- 不載入遠端程式碼。
+
+#### IPC 身分驗證
+
+- Native host 的 `allowed_origins` 只列出正式的擴充功能 ID；此欄位不支援萬用字元。`[文件]` [Chrome Native Messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging) Native host 也要檢查瀏覽器傳入的來源參數。
+- 來源參數不足以證明身分，因為其他本機程式也能自行啟動 native host 並偽造參數 `[推論]`。因此首次連線必須在 BarLens Desktop 中由使用者確認配對。
+- Named pipe 必須明確設定存取權限，只允許目前的登入工作階段，並拒絕遠端連線。預設的安全描述元會給 Everyone 讀取權，不能使用。`[文件]` [Named Pipe Security](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)
+- 連線兩端都要確認對方程序的身分，並防止其他程式搶先建立同名的 pipe。
+- 不使用沒有驗證的 localhost 連接埠，因為網頁與其他程式都可能連線。
+- 所有訊息視為不可信任：檢查協定版本、格式、大小與允許的命令，不合規定就拒絕並中斷連線。
+- 這些措施無法防禦已經以同一使用者身分執行的惡意程式，此限制必須如實說明。
+
+#### 使用者同意
+
+- 功能預設關閉，由使用者在 Desktop 與擴充功能兩邊各自啟用。
+- 只處理使用者主動選擇的分頁，不列舉或記錄其他分頁與瀏覽紀錄。
+- 傳送分頁標題或網址前先說明用途，且只傳送功能必需的欄位。這些內容不寫入日誌，也不離開本機。
+- 使用中要有明顯指示，可隨時停止；解除配對後，憑證與登錄項目一併移除。
+
+#### 內容保護
+
+- 不繞過 DRM、內容保護或網站限制，不讀取或攔截加密媒體的金鑰。
+- 不下載、不錄製，也不保存影音。
+- 遇到受保護的內容時，PreviewSourceStatus 設為「無法預覽」。
+- 發布前確認相關網站的服務條款，以及 Chrome 與 Edge 商店政策 `[未驗證]`。
+
+## 行情資料流
+
+```text
+REST 歷史 K 線 ─┐
+                ├─ 正規化 → 排序、去重 → 交易時段模型 → Widget
+WebSocket／SSE ─┘
+```
+
+Provider 介面只輸出正規化資料，不外洩供應商的欄位名稱。共同規則：
+
+- 先開始接收即時資料並暫存，再取歷史資料，最後合併，避免中間出現缺口。
+- 每筆資料都帶商品、時段類型、時段開始日與時間。去重的鍵值依 Provider 能提供的欄位決定。
+- 重連採遞增間隔並重新訂閱，接著再補一次歷史資料。
+- Provider 分別回報 ConnectionStatus、MarketDataFreshness 與 MarketProviderStatus，不自行合併，見[五種狀態分開管理](#5-五種狀態分開管理)。
+
+### 交易時段
+
+| 商品 | 時段 | 依據 |
+| --- | --- | --- |
+| 台指期日盤 | 08:45–13:45；到期契約最後交易日到 13:30 | `[文件]` [臺灣期貨交易所](https://www.taifex.com.tw/cht/2/tX)，查證日期 2026-12-23 |
+| 台指期夜盤 | 15:00–次日 05:00；到期契約最後交易日無夜盤 | 同上 |
+| 上市、上櫃現貨與指數 | 09:00–13:30 | `[未驗證]`，實作前需以交易所文件確認 |
+| 休市日 | 資料來源未定 | `[未驗證]` |
+
+夜盤跨越午夜，所以不能以日曆日期分組。Fugle 的日內行情以夜盤開盤當天為日期，歷史行情則使用不同的日期 `[文件]`，合併時必須轉換。
+
+## 行情資料來源
+
+**查證日期：2026-12-23。** 費用、限制與條款隨時可能變動，實作與發布前都要重新查證，並更新日期。
+
+### Fugle
+
+| 項目 | 內容（查證日期 2026-12-23） |
+| --- | --- |
+| 基本用戶 | 免費；台股 WebSocket 5 訂閱、1 連線；台股日內行情 60 次／分鐘；不含期權行情 |
+| 開發者 | $1,499／月或 $14,990／年；台股與期權 WebSocket 各 300 訂閱、2 連線；日內行情各 600 次／分鐘 |
+| 進階用戶 | $2,999／月或 $29,990／年；台股與期權 WebSocket 各 2,000 訂閱、3 連線；日內行情各 2,000 次／分鐘 |
+| 期權歷史行情 | 基本用戶不含；開發者 60 次／分鐘，標示「體驗至 2026/12/31」，之後是否保留 `[未驗證]`；進階用戶 60 次／分鐘 |
+| 指數代碼 | 加權指數 `IX0001`、櫃買指數 `IX0043` |
+| 台指期近月 | 別名 `TXF1!`。最後交易日當天仍指向到期合約，次一交易日才切換 |
+| 夜盤 | REST 使用 `session=afterhours`，WebSocket 使用 `afterHours` |
+| 連線維持 | 伺服器每 30 秒送出 heartbeat |
+| 帳號 | 每位使用者限用一個帳號，不得規避使用限制 |
+| 資料授權 | 需遵守證交所、期交所與櫃買中心的交易資訊使用管理辦法；不得轉接、出售、出租、轉讓、再授權或傳送予第三人 |
+
+來源：[方案及價格](https://developer.fugle.tw/docs/pricing)、[使用規範與聲明](https://developer.fugle.tw/docs/data/intro)、[完整 API 文件](https://developer.fugle.tw/llms-full.txt)。
+
+因此，**台指期功能不能使用 Fugle 免費方案。** 期貨行情中 `previousClose` 是否等於應採用的參考價 `[未驗證]`。
+
+### Shioaji
+
+| 項目 | 內容（查證日期 2026-12-23） |
+| --- | --- |
+| 連線方式 | 使用者需另外執行 `shioaji server start`，由本機 server 提供 HTTP API 與 SSE |
+| 訂閱與連線 | 最多 200 個訂閱；每個 `person_id` 最多 5 個連線；每日登入最多 1,000 次 |
+| 流量 | 每日 500 MB 起，依交易量提高；訂閱推送不計入流量 |
+| 台指期 | 必須先查出 `target_code`。漏帶時伺服器仍回 200，但只會送出 heartbeat |
+| 重連 | SSE 重連後需重新訂閱 |
+| 費用、開戶條件與資料授權 | `[未驗證]` |
+
+來源：[使用限制](https://sinotrade.github.io/tutor/limit/)、[期貨串流](https://sinotrade.github.io/tutor/market_data/streaming/futures/)。
+
+`target_code` 的錯誤不會回報。交易時段內持續「已連線但沒有行情」時，Provider 必須檢查訂閱內容並記錄警告；非交易時段則屬正常。
+
+### 授權對設計的影響
+
+- 每位使用者使用自己的金鑰，在自己的電腦連線。BarLens 不架設轉接伺服器。
+- 測試資料一律合成，不提交真實行情。
+- BarLens 公開發布是否需要額外授權 `[未驗證]`，Phase 5 前必須向資料商確認。
+
+## 相容性結論總表
+
+| 項目 | 狀態 |
+| --- | --- |
+| 子視窗可使用 `WS_EX_LAYERED` | `[文件]` |
+| DWM Thumbnail 不支援子視窗目的地 | `[文件]` |
+| `TaskbarCreated` 只送給 top-level window | `[文件]` |
+| 工作列結構與尺寸 | `[實測]` 只限 E1 |
+| 不用 DLL Injection 即可嵌入 | `[推論]`，依據第三方專案；BarLens 尚未測試 |
+| 自動隱藏、全螢幕時隨工作列隱藏 | `[推論]` |
+| UI thread 卡住對工作列的影響 | `[推論]`，程度未知 |
+| Native host 由瀏覽器以獨立程序啟動 | `[文件]` |
+| Browser Companion 的影音傳輸方式 | `[未驗證]` |
+| 工作列的 DPI Awareness Context | `[未驗證]` |
+| E1 以外的 Windows 11 版本 | `[未驗證]` |
+
+## 參考專案
+
+只參考做法，不複製程式碼。
+
+- [TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor)：Anti 996 License。
+- [ComposeWindowsTaskBar](https://github.com/LionZXY/ComposeWindowsTaskBar)：README 標示 Apache-2.0。
