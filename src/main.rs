@@ -1,4 +1,8 @@
+mod host;
+mod layout;
 mod platform;
+mod render;
+mod taskbar;
 
 use std::process::ExitCode;
 
@@ -8,5 +12,12 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     println!("BarLens {}", env!("CARGO_PKG_VERSION"));
+    if std::env::args().any(|argument| argument == "--version") {
+        return ExitCode::SUCCESS;
+    }
+    if let Err(error) = host::run() {
+        eprintln!("BarLens stopped: {error}");
+        return ExitCode::FAILURE;
+    }
     ExitCode::SUCCESS
 }

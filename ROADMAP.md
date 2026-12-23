@@ -4,11 +4,11 @@
 
 更新日期：2026-12-23
 
-- **目標**：完成 Phase 1。目前分支為 `feature/project-scaffold`。
+- **目標**：完成 Phase 1。目前分支為 `feature/embedded-host`（#2）。
 - **已完成**：可行性查證；五份規劃文件已通過審查。Phase 1 計畫原則上已同意。
-- **已實作並在本機驗證**：Rust 專案骨架與 Per-Monitor V2 manifest（#1）。fmt、clippy、test 均通過；移除 manifest 時測試會失敗。
-- **待驗證**：GitHub Actions CI 尚未執行，需要先開 pull request。
-- **尚未開始**：工作列測試元件（#2）、DWM Thumbnail 測試（#3）。
+- **已完成並合併**：Rust 專案骨架與 CI（#1）。
+- **進行中**：工作列測試元件（#2）。掛載、定位、繪圖與程式結束已在 E1 驗證，結果見[測試結果](#測試結果)。主題切換與 Explorer 重啟已實作，但尚未測試。
+- **尚未開始**：DWM Thumbnail 測試（#3）。
 - **已確認的決定**：
   - Market 使用 Embedded Host，Live Preview 使用 Overlay Host，兩者共用 Host 抽象。
   - Phase 1 放在通知區左側；正式版本保留靠左與靠右的能力。
@@ -20,7 +20,7 @@
   - Rust 1.100.1（`x86_64-pc-windows-msvc`）、MSVC 14.44.35207、Windows SDK 10.0.26100.0。
   - 最小的 Rust 程式，以及呼叫 `user32` 與 `dwmapi` 的程式，都能編譯並執行。
 - **遠端 Repository**：`ShowXD/bar-lens` 已建立且未公開，`origin` 與 `main` 的上游已設定並驗證可用。
-- **下一步**：推送分支、開 pull request 並確認 CI 通過，合併後開始 #2。
+- **下一步**：完成 #2 其餘的[驗收標準](#驗收標準)。重啟 Explorer、變更縮放與主題前需先告知使用者。
 
 ## 階段總覽
 
@@ -83,9 +83,10 @@
 | --- | --- |
 | `Cargo.toml`、`Cargo.lock`、`.gitignore` | 專案設定；runtime 依賴只有 `windows` |
 | `build.rs`、`app.manifest` | 嵌入 Per-Monitor V2 與 Windows 相容性宣告 |
-| `src/main.rs` | 啟動、控制視窗、訊息迴圈 |
-| `src/platform.rs` | DPI awareness 等共用的 Win32 封裝 |
-| `src/taskbar.rs` | 工作列尋找、掛載、UI Automation worker |
+| `src/main.rs` | 啟動與參數 |
+| `src/host.rs` | 控制視窗、訊息迴圈、Embedded Host |
+| `src/platform.rs` | DPI awareness 與系統主題 |
+| `src/taskbar.rs` | 工作列尋找、UI Automation worker |
 | `src/layout.rs` | 位置計算純函式與單元測試 |
 | `src/render.rs` | 測試圖案 |
 | `src/dwm_probe.rs` | DWM 測試模式與本機測試視窗 |
@@ -97,7 +98,7 @@
 1. 建立專案、manifest 與 CI。
 2. 建立隱藏的 top-level 控制視窗。
 3. 掛載元件視窗，並記錄 `SetParent` 前後的 DPI 狀態。
-4. 在獨立的 MTA 執行緒以 UI Automation 量測位置，每秒一次，有變化才通知 UI thread。
+4. 在獨立的 MTA 執行緒量測位置：每秒以 Win32 檢查開始按鈕與通知區是否移動，移動時或每 5 秒才以 UI Automation 查詢；有變化才通知 UI thread。
 5. 繪製測試圖案，只在尺寸、DPI 或主題改變時重畫。
 6. 處理主題變更與 Explorer 重啟。
 7. 執行 DWM 測試。
@@ -164,20 +165,20 @@
 
 自動檢查：
 
-- [ ] `cargo fmt --check`
-- [ ] `cargo clippy --all-targets -- -D warnings`
-- [ ] `cargo test`
+- [x] `cargo fmt --check`
+- [x] `cargo clippy --all-targets -- -D warnings`
+- [x] `cargo test`
 
 必須通過：
 
-- [ ] 元件顯示在通知區左側，不重疊任何按鈕；開關多個程式後 2 秒內修正位置。
+- [x] 元件顯示在通知區左側，不重疊任何按鈕；開關多個程式後 2 秒內修正位置。
 - [ ] 100%、125%、150% 縮放下，位置正確且文字清晰。
 - [ ] DPI 紀錄表已填完，掛載後元件仍是 Per-Monitor V2。
 - [ ] 切換深色與淺色主題後 2 秒內更新。
 - [ ] Explorer 重啟三次，每次都在 5 秒內恢復，沒有重複的元件。
 - [ ] 全螢幕影片、全螢幕遊戲與自動隱藏時，元件隨工作列隱藏並正確恢復。
 - [ ] 開始功能表、工作列按鈕與通知區都能正常點擊。
-- [ ] 強制結束 BarLens 後，工作列沒有殘留或異常。
+- [x] 強制結束 BarLens 後，工作列沒有殘留或異常。
 - [ ] 閒置 5 分鐘：平均 CPU 低於單核心 0.5%，private memory 低於 30 MB，GPU 接近 0%。
 
 資源數字是暫定目標，尚無實測依據，可依結果調整。
@@ -192,16 +193,24 @@
 
 ### 測試結果
 
-尚未執行。
+E1 的定義見 [ARCHITECTURE.md](ARCHITECTURE.md#測試環境)。
 
 | 日期 | Windows build | 環境 | 項目 | 結果 |
 | --- | --- | --- | --- | --- |
+| 2026-12-23 | 26300.10251 | E1 | 掛載與顯示 | 通過。透明背景正確，沒有重疊按鈕 |
+| 2026-12-23 | 26300.10251 | E1 | DPI（96） | `SetParent` 前後，元件與 `Shell_TrayWnd` 都是 96、Per-Monitor V2；UI thread 也維持 Per-Monitor V2 |
+| 2026-12-23 | 26300.10251 | E1 | 重新定位 | 通過。新增 8 個按鈕後由 200 px 縮為 192 px；移除後約 1 秒恢復 |
+| 2026-12-23 | 26300.10251 | E1 | 開關開始功能表 | 元件維持顯示 |
+| 2026-12-23 | 26300.10251 | E1 | 結束程式 | `WM_CLOSE` 正常結束；強制結束後沒有殘留 |
+| 2026-12-23 | 26300.10251 | E1 | 資源（release，30 秒，非正式驗收） | CPU 0.21%、private memory 6 MB；Explorer CPU 0.65% → 0.68% |
+
+已知限制：工作列圖示靠左時，開始按鈕不會移動，新增按鈕後最久約 5 秒才會重新定位，**不符合 2 秒的標準**。上述結果只涵蓋圖示置中。
 
 ## 待查事項
 
 | 事項 | 期限 |
 | --- | --- |
-| 工作列的 DPI Awareness Context | Phase 1 |
+| 圖示靠左時，如何以低成本在 2 秒內偵測按鈕變動 | Phase 4 前 |
 | 其他 Windows 11 版本的行為 | Phase 5 前 |
 | 現貨交易時段與休市日的正式來源 | Phase 3 前 |
 | 台指期日盤與夜盤應使用的參考價欄位 | Phase 3 前 |

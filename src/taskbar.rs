@@ -1,0 +1,223 @@
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::Duration;
+
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
+    TreeScope_Descendants, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+    UIA_PaneControlTypeId,
+};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, FindWindowW, GetWindowRect, PostMessageW,
+};
+use windows::core::{Error, Result, w};
+
+use crate::layout::{Rect, TaskbarGeometry};
+
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// UI Automation queries cost Explorer noticeable CPU time, so they run at most this many polls
+/// apart unless `landmarks` moved.
+const POLLS_BETWEEN_QUERIES: u32 = 5;
+/// The poll after a movement queries again, because buttons may still be animating.
+const QUERIES_AFTER_MOVEMENT: u32 = 2;
+
+/// `window` is a raw handle because `HWND` cannot cross threads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Taskbar {
+    pub window: isize,
+    pub geometry: TaskbarGeometry,
+}
+
+pub struct TaskbarMonitor {
+    pub remeasure: Sender<()>,
+    pub changes: Receiver<Option<Taskbar>>,
+}
+
+/// Measures the primary taskbar on its own thread and posts `message` to `controller` on change.
+pub fn monitor(controller: HWND, message: u32) -> TaskbarMonitor {
+    let (remeasure, remeasure_requests) = channel();
+    let (change_sender, changes) = channel();
+    let controller = controller.0 as isize;
+    std::thread::spawn(move || {
+        if let Err(error) = run(controller, message, &remeasure_requests, &change_sender) {
+            eprintln!("taskbar monitor stopped: {error}");
+            let _ = change_sender.send(None);
+            notify(controller, message);
+        }
+    });
+    TaskbarMonitor { remeasure, changes }
+}
+
+struct ComApartment;
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        // SAFETY: Only constructed after CoInitializeEx succeeded on this thread.
+        unsafe { CoUninitialize() };
+    }
+}
+
+fn notify(controller: isize, message: u32) {
+    // SAFETY: Posting to a stale handle fails without side effects.
+    let posted = unsafe {
+        PostMessageW(
+            Some(HWND(controller as *mut _)),
+            message,
+            WPARAM(0),
+            LPARAM(0),
+        )
+    };
+    if let Err(error) = posted {
+        eprintln!("cannot notify the UI thread: {error}");
+    }
+}
+
+fn run(
+    controller: isize,
+    message: u32,
+    remeasure_requests: &Receiver<()>,
+    changes: &Sender<Option<Taskbar>>,
+) -> Result<()> {
+    // SAFETY: First COM call on this thread, which owns no windows; balanced by ComApartment.
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
+    let _apartment = ComApartment;
+    // SAFETY: COM is initialized; the interfaces are dropped before `_apartment`.
+    let (automation, obstacle_condition, cache) = unsafe {
+        let automation: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+        let cache = automation.CreateCacheRequest()?;
+        cache.AddProperty(UIA_BoundingRectanglePropertyId)?;
+        // Panes are containers spanning the taskbar. Anything else counts as an obstacle, so an
+        // unknown element makes the widget hide instead of covering it.
+        let obstacle_condition =
+            automation.CreateNotCondition(&automation.CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &VARIANT::from(UIA_PaneControlTypeId.0),
+            )?)?;
+        (automation, obstacle_condition, cache)
+    };
+
+    let mut last_reported = None;
+    let mut last_landmarks = None;
+    let mut pending_queries = 0;
+    let mut polls_since_query = 0;
+    loop {
+        let current_landmarks = landmarks();
+        if last_landmarks.as_ref() != Some(&current_landmarks) {
+            last_landmarks = Some(current_landmarks);
+            pending_queries = QUERIES_AFTER_MOVEMENT;
+        }
+        polls_since_query += 1;
+        if pending_queries > 0 || polls_since_query >= POLLS_BETWEEN_QUERIES {
+            pending_queries = pending_queries.saturating_sub(1);
+            polls_since_query = 0;
+            let current = match measure(&automation, &obstacle_condition, &cache) {
+                Ok(taskbar) => Some(taskbar),
+                Err(error) => {
+                    if !matches!(last_reported, Some(None)) {
+                        eprintln!("taskbar not measurable, hiding: {error}");
+                    }
+                    None
+                }
+            };
+            if last_reported.as_ref() != Some(&current) {
+                if changes.send(current.clone()).is_err() {
+                    return Ok(());
+                }
+                notify(controller, message);
+                last_reported = Some(current);
+            }
+        }
+        match remeasure_requests.recv_timeout(POLL_INTERVAL) {
+            Ok(()) => {
+                last_reported = None;
+                pending_queries = QUERIES_AFTER_MOVEMENT;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+    }
+}
+
+/// Cheap signal that the layout changed: with centered icons the Start window moves whenever a
+/// button is added or removed. Missing windows yield `None`, which also counts as a change.
+fn landmarks() -> [Option<(isize, RECT)>; 3] {
+    // SAFETY: Window lookups take static strings and tolerate stale parents.
+    let windows = unsafe {
+        let taskbar = FindWindowW(w!("Shell_TrayWnd"), None).ok();
+        [
+            taskbar,
+            taskbar.and_then(|parent| FindWindowExW(Some(parent), None, w!("Start"), None).ok()),
+            taskbar.and_then(|parent| {
+                FindWindowExW(Some(parent), None, w!("TrayNotifyWnd"), None).ok()
+            }),
+        ]
+    };
+    windows.map(|window| {
+        let window = window?;
+        Some((window.0 as isize, window_rect(window).ok()?))
+    })
+}
+
+fn window_rect(window: HWND) -> Result<RECT> {
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a valid output pointer.
+    unsafe { GetWindowRect(window, &mut rect) }?;
+    Ok(rect)
+}
+
+fn measure(
+    automation: &IUIAutomation,
+    obstacle_condition: &IUIAutomationCondition,
+    cache: &IUIAutomationCacheRequest,
+) -> Result<Taskbar> {
+    // SAFETY: Window lookups take static strings; COM interfaces live on this thread.
+    let (window, notification_area, dpi, elements) = unsafe {
+        let window = FindWindowW(w!("Shell_TrayWnd"), None)?;
+        let notification_area = FindWindowExW(Some(window), None, w!("TrayNotifyWnd"), None)?;
+        let elements = automation.ElementFromHandle(window)?.FindAllBuildCache(
+            TreeScope_Descendants,
+            obstacle_condition,
+            cache,
+        )?;
+        (window, notification_area, GetDpiForWindow(window), elements)
+    };
+    let bounds = window_rect(window)?;
+    let notification_left = window_rect(notification_area)?.left - bounds.left;
+
+    let mut obstacles = Vec::new();
+    // SAFETY: The array and its elements were created on this thread with the bounds cached.
+    unsafe {
+        for index in 0..elements.Length()? {
+            let rect = elements.GetElement(index)?.CachedBoundingRectangle()?;
+            if rect.right > rect.left && rect.bottom > rect.top {
+                obstacles.push(Rect {
+                    left: rect.left - bounds.left,
+                    top: rect.top - bounds.top,
+                    right: rect.right - bounds.left,
+                    bottom: rect.bottom - bounds.top,
+                });
+            }
+        }
+    }
+    if obstacles.is_empty() {
+        return Err(Error::new(
+            windows::Win32::Foundation::E_FAIL,
+            "no taskbar buttons found",
+        ));
+    }
+    Ok(Taskbar {
+        window: window.0 as isize,
+        geometry: TaskbarGeometry {
+            height: bounds.bottom - bounds.top,
+            dpi,
+            notification_left,
+            obstacles,
+        },
+    })
+}

@@ -161,7 +161,7 @@ DPI 值與 DPI Awareness Context 是兩回事，必須分別驗證：
 | 讀取方式 | `GetDpiForWindow` | `GetWindowDpiAwarenessContext`，再用 `AreDpiAwarenessContextsEqual` 比較 |
 | 出錯時的現象 | 尺寸或位置錯誤 | 模糊，或座標被系統虛擬化 |
 
-兩個視窗的 DPI 值相同，不代表 awareness context 相同。E1 只讀過 DPI 值（96），**沒有讀過工作列的 awareness context** `[未驗證]`。
+兩個視窗的 DPI 值相同，不代表 awareness context 相同。E1 的工作列在 96 DPI 時為 Per-Monitor V2 `[實測]`；其他縮放比例尚未測試。
 
 父子視窗分屬不同程序且 awareness 模式不同時，`SetParent` 會強制重設子視窗程序的模式。`[文件]` [SetParent](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setparent) 所以程式會以 manifest 宣告 Per-Monitor V2，並在 `SetParent` 前後各記錄一次兩個視窗的兩種數值。記錄格式見 [ROADMAP.md](ROADMAP.md#dpi-紀錄)。
 
@@ -179,6 +179,8 @@ E1 的觀察 `[實測]`：
 
 - 工作列按鈕沒有各自的 `HWND`，需透過 UI Automation 取得位置 `[推論]`。
 - UI Automation 的類別名稱（例如 `Taskbar.TaskListButtonAutomationPeer`）未公開，可能隨版本改變。
+- UI Automation 樹中，容器的類型是 `Pane`，按鈕則不是 `[實測]`。因此所有非 `Pane` 元素都視為障礙物，不認識的元素只會讓元件縮小或隱藏。
+- 每秒執行 UI Automation 查詢，會讓 Explorer 的 CPU 從約 0.4% 升到 2.1% `[實測]`。所以平時只用 Win32 檢查開始按鈕與通知區，移動時或每 5 秒才查詢。
 - 安全條件是「不重疊任何已知按鈕」。無法確認時就隱藏元件。
 
 Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，因此從 Phase 1 起遵守：
@@ -193,8 +195,9 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
 
 - Windows 8 起，子視窗支援 `WS_EX_LAYERED`。`[文件]` [Extended Window Styles](https://learn.microsoft.com/en-us/windows/win32/winmsg/extended-window-styles)
 - Phase 1 用 Direct2D 畫到 32-bit 點陣圖，再以 `UpdateLayeredWindow` 顯示，不需要常駐的 swap chain。
+- 使用 Direct2D 的軟體繪圖。改用後 private memory 從 36 MB 降到 6 MB `[實測]`。
 - DirectComposition 也能綁定同程序的子視窗，是效能不足時的備案。`[文件]` [CreateTargetForHwnd](https://learn.microsoft.com/en-us/windows/win32/api/dcomp/nf-dcomp-idcompositiondevice-createtargetforhwnd)
-- 在工作列上能否正確呈現透明效果 `[未驗證]`。
+- 透明效果在 E1 的工作列上呈現正確 `[實測]`。
 
 ## Live Preview
 
@@ -340,12 +343,12 @@ Provider 介面只輸出正規化資料，不外洩供應商的欄位名稱。�
 | DWM Thumbnail 不支援子視窗目的地 | `[文件]` |
 | `TaskbarCreated` 只送給 top-level window | `[文件]` |
 | 工作列結構與尺寸 | `[實測]` 只限 E1 |
-| 不用 DLL Injection 即可嵌入 | `[推論]`，依據第三方專案；BarLens 尚未測試 |
+| 不用 DLL Injection 即可嵌入 | `[實測]` 只限 E1 |
 | 自動隱藏、全螢幕時隨工作列隱藏 | `[推論]` |
 | UI thread 卡住對工作列的影響 | `[推論]`，程度未知 |
 | Native host 由瀏覽器以獨立程序啟動 | `[文件]` |
 | Browser Companion 的影音傳輸方式 | `[未驗證]` |
-| 工作列的 DPI Awareness Context | `[未驗證]` |
+| 工作列的 DPI Awareness Context | `[實測]` 只限 E1、96 DPI |
 | E1 以外的 Windows 11 版本 | `[未驗證]` |
 
 ## 參考專案
