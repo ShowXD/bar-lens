@@ -4,9 +4,11 @@
 
 更新日期：2026-12-23
 
-- **目標**：開始 Phase 1。
+- **目標**：完成 Phase 1。目前分支為 `feature/project-scaffold`。
 - **已完成**：可行性查證；五份規劃文件已通過審查。Phase 1 計畫原則上已同意。
-- **尚未開始**：所有專案程式碼與測試。
+- **已實作並在本機驗證**：Rust 專案骨架與 Per-Monitor V2 manifest（#1）。fmt、clippy、test 均通過；移除 manifest 時測試會失敗。
+- **待驗證**：GitHub Actions CI 尚未執行，需要先開 pull request。
+- **尚未開始**：工作列測試元件（#2）、DWM Thumbnail 測試（#3）。
 - **已確認的決定**：
   - Market 使用 Embedded Host，Live Preview 使用 Overlay Host，兩者共用 Host 抽象。
   - Phase 1 放在通知區左側；正式版本保留靠左與靠右的能力。
@@ -18,7 +20,7 @@
   - Rust 1.100.1（`x86_64-pc-windows-msvc`）、MSVC 14.44.35207、Windows SDK 10.0.26100.0。
   - 最小的 Rust 程式，以及呼叫 `user32` 與 `dwmapi` 的程式，都能編譯並執行。
 - **遠端 Repository**：`ShowXD/bar-lens` 已建立且未公開，`origin` 與 `main` 的上游已設定並驗證可用。
-- **下一步**：確認 issue 內容與分支名稱，再開始 Phase 1。
+- **下一步**：推送分支、開 pull request 並確認 CI 通過，合併後開始 #2。
 
 ## 階段總覽
 
@@ -82,10 +84,12 @@
 | `Cargo.toml`、`Cargo.lock`、`.gitignore` | 專案設定；runtime 依賴只有 `windows` |
 | `build.rs`、`app.manifest` | 嵌入 Per-Monitor V2 與 Windows 相容性宣告 |
 | `src/main.rs` | 啟動、控制視窗、訊息迴圈 |
+| `src/platform.rs` | DPI awareness 等共用的 Win32 封裝 |
 | `src/taskbar.rs` | 工作列尋找、掛載、UI Automation worker |
 | `src/layout.rs` | 位置計算純函式與單元測試 |
 | `src/render.rs` | 測試圖案 |
 | `src/dwm_probe.rs` | DWM 測試模式與本機測試視窗 |
+| `tests/manifest.rs` | 確認 manifest 已嵌入且生效 |
 | `.github/workflows/ci.yml` | fmt、clippy、test |
 
 ### 實作順序

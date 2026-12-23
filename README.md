@@ -2,7 +2,7 @@
 
 BarLens 是以 Rust 開發的 Windows 11 工作列小工具平台，讓你不必開啟額外視窗、不必懸停或點擊，就能直接在工作列看到即時資訊。
 
-> **目前狀態：規劃階段，尚無可執行版本。** 進度見 [ROADMAP.md](ROADMAP.md)。
+> **目前狀態：Phase 1 開發中，只有專案骨架，還沒有任何小工具。** 進度見 [ROADMAP.md](ROADMAP.md)。
 
 ## 規劃中的小工具
 
@@ -25,10 +25,14 @@ BarLens Desktop 是獨立的 Rust 原生應用程式，不需要瀏覽器擴充�
 
 ## 從原始碼建置
 
-專案目前沒有程式碼。Phase 1 開始後需要：
+需要：
 
 - Rust stable，target 為 `x86_64-pc-windows-msvc`。
 - Visual Studio 或 Build Tools 的「使用 C++ 的桌面開發」工作負載，包含 MSVC x64/x86 build tools 與 Windows 11 SDK。
+
+```powershell
+cargo build --release
+```
 
 ## 行情資料
 

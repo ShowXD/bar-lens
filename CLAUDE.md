@@ -54,8 +54,6 @@ BarLens 是 Windows 11 工作列小工具平台，使用 Rust。開始工作前�
 
 ## 檢查指令
 
-Phase 1 建立 Cargo 專案後適用：
-
 ```powershell
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
