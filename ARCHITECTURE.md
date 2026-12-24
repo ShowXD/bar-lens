@@ -204,15 +204,19 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
 ## Live Preview
 
 - 使用 Overlay Host 與 DWM Thumbnail。`rcSource` 可指定來源區域，`fSourceClientAreaOnly` 可只取工作區。`[文件]` [DWM_THUMBNAIL_PROPERTIES](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ns-dwmapi-dwm_thumbnail_properties)
-- 來源最小化、被遮蔽，或受內容保護時的畫面 `[未驗證]`。不嘗試繞過內容保護。
+- 來源被遮蔽時縮圖持續更新；最小化時停在最後畫面；關閉後變黑，縮圖 handle 同時失效；來源縮放後必須重新設定 `rcSource` `[實測]`（E1，2026-12-24，本機測試視窗）。受內容保護時的畫面 `[未驗證]`，不嘗試繞過。
 - 瀏覽器的子母畫面視窗不會比原分頁存活更久，關閉分頁就會一起關閉 `[文件]`（[Chrome](https://developer.chrome.com/docs/web-platform/document-picture-in-picture)、[WICG](https://wicg.github.io/document-picture-in-picture/)，2026-12-24 查證）。因此只靠縮圖時，來源分頁必須保持開啟。
 - 使用 YouTube 內嵌播放器 API 的做法受到限制：內嵌播放器至少 200×200 px、不得遮蓋、須以 HTTP Referer 表明身分 `[文件]`（[Required Minimum Functionality](https://developers.google.com/youtube/terms/required-minimum-functionality)，2026-12-24 查證），也不得在播放器未顯示時播放 `[文件]`（[Developer Policies](https://developers.google.com/youtube/terms/developer-policies)，2026-12-24 查證）。工作列高 48 px，放不下符合規定的播放器。
-- **候選做法：螢幕外的瀏覽器視窗。** BarLens 以獨立的使用者資料夾開啟一個 Edge 應用程式視窗，移到螢幕外，再用 DWM Thumbnail 顯示。使用者自己的瀏覽器與分頁可以關閉。`[實測]`（E1，2026-12-24，本機合成影片）：
+- **採用做法：螢幕外的瀏覽器視窗。** BarLens 以獨立的使用者資料夾開啟一個 Edge 應用程式視窗，移到螢幕外，再用 DWM Thumbnail 顯示。使用者自己的瀏覽器與分頁可以關閉。`[實測]`（E1，2026-12-24，本機合成影片）：
   - 預設參數：頁面變成 `hidden`，影片停止更新，縮圖全黑。
   - 加上 `--disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows --disable-renderer-backgrounding`：頁面維持 `visible`，影片約 30 fps，縮圖持續更新。沒有逐一確認哪個參數是必要的，這些參數也可能隨 Edge 版本改變。
   - 以 Brave 159.1.101.67、相同參數與全新設定檔播放一部 YouTube 公開影片（480×320、靜音、未登入）：約 40 秒內縮圖持續更新，沒有看到廣告。只測一部影片，不能推論所有影片都沒有廣告。9 個程序合計 private memory 約 709 MB，CPU 約單核心 8%；GPU 未量測。
-  - 縮圖包含標題列、Brave 提示列與 YouTube 頁首，影片下半部也在視窗範圍外。需要裁切到播放器，並調整來源視窗的大小；來源在螢幕外，尺寸不影響使用者。
+  - 測試模式 `--probe-video` 以 UI Automation 尋找 class name 含 `html5-video-player` 的元素，只顯示播放器，再置中裁成縮圖比例。這是 YouTube 網頁的內部名稱，不是公開契約；其他網站需要另外處理。
+  - 瀏覽器放進 `KILL_ON_JOB_CLOSE` 的 job object，BarLens 結束或當掉時會一起關閉。當掉時暫時設定檔會留在 `%TEMP%`。
+  - 以系統管理員權限執行時，Chromium 會結束原本的程序（`[推論]` 自行降權重啟），因此無法使用，BarLens 會顯示訊息後結束。
   - 這種方式播放的是一般網頁，不使用內嵌播放器 API。聲音、登入、受 DRM 保護的內容、長時間播放，以及服務條款是否允許 `[未驗證]`。廣告是否封鎖由使用者的瀏覽器決定，BarLens 不處理；也不下載影片或繞過內容保護。
+- **Overlay 會被工作列蓋住。** 工作列也是置頂視窗，使用時會移到縮圖前面；開始功能表開啟期間層級更高，一般的置頂視窗無法超過 `[實測]`（E1，2026-12-24）。測試模式每 0.5 秒把縮圖移回最前面，所以只有層級 6 期間看不到縮圖。
+- 縮圖維持置頂，也可能蓋在全螢幕程式上 `[推論]`。Phase 2 的 Overlay Host 必須在全螢幕與工作列自動隱藏時隱藏縮圖。
 - 先用可持續更新的本機測試視窗確認 API 行為，再測試 YouTube，避免把瀏覽器的節流或內容保護誤認為 DWM 的限制。
 - Windows Graphics Capture 是備案。移除擷取邊框需要使用者同意，並在 package manifest 宣告 `graphicsCaptureWithoutBorder`。`[文件]` [IsBorderRequired](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired) 未封裝的 Portable EXE 因此可能無法移除邊框 `[推論]`。
 
@@ -350,7 +354,7 @@ Provider 介面只輸出正規化資料，不外洩供應商的欄位名稱。�
 | 項目 | 狀態 |
 | --- | --- |
 | 子視窗可使用 `WS_EX_LAYERED` | `[文件]` |
-| DWM Thumbnail 不支援子視窗目的地 | `[文件]` |
+| DWM Thumbnail 不支援子視窗目的地 | `[文件]`、`[實測]` 只限 E1 |
 | `TaskbarCreated` 只送給 top-level window | `[文件]` |
 | 工作列結構與尺寸 | `[實測]` 只限 E1 |
 | 不用 DLL Injection 即可嵌入 | `[實測]` 只限 E1 |
