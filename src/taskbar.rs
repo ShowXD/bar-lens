@@ -122,6 +122,8 @@ fn run(
                     if !matches!(last_reported, Some(None)) {
                         eprintln!("taskbar not measurable, hiding: {error}");
                     }
+                    // A restarting Explorer creates the taskbar before its buttons.
+                    pending_queries = pending_queries.max(1);
                     None
                 }
             };
