@@ -2,11 +2,11 @@ use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GA_PARENT, GWL_STYLE,
-    GetAncestor, GetMessageW, HWND_TOP, IsWindow, MA_NOACTIVATE, MSG, PostMessageW,
+    GetAncestor, GetMessageW, HWND_TOP, IsWindow, KillTimer, MA_NOACTIVATE, MSG, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    WM_APP, WM_CLOSE, WM_MOUSEACTIVATE, WM_SETTINGCHANGE, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    SWP_SHOWWINDOW, SetParent, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, WM_APP, WM_CLOSE, WM_MOUSEACTIVATE, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
@@ -23,6 +23,9 @@ const WIDGET_CLASS: PCWSTR = w!("BarLensWidget");
 const TASKBAR_CHANGED: u32 = WM_APP;
 const TASKBAR_RECREATED: u32 = WM_APP + 1;
 const SETTINGS_CHANGED: u32 = WM_APP + 2;
+
+const RETRY_TIMER: usize = 1;
+const RETRY_DELAY_MILLISECONDS: u32 = 1000;
 
 struct Window(HWND);
 
@@ -127,6 +130,7 @@ impl EmbeddedHost {
 }
 
 struct Application {
+    controller: HWND,
     renderer: Renderer,
     monitor: TaskbarMonitor,
     taskbar: Option<Taskbar>,
@@ -141,6 +145,20 @@ impl Application {
         if let Err(error) = self.arrange() {
             eprintln!("cannot show the widget: {error}");
             self.host = None;
+            // The taskbar rejects children while Windows raises it above normal windows, and its
+            // geometry may not change afterwards, so nothing else would trigger another attempt.
+            // SAFETY: The controller window belongs to this thread and there is no callback.
+            if unsafe {
+                SetTimer(
+                    Some(self.controller),
+                    RETRY_TIMER,
+                    RETRY_DELAY_MILLISECONDS,
+                    None,
+                )
+            } == 0
+            {
+                eprintln!("cannot schedule a retry: {}", Error::from_thread());
+            }
         }
     }
 
@@ -259,6 +277,7 @@ fn create_controller() -> Result<Window> {
 pub fn run() -> Result<()> {
     let controller = create_controller()?;
     let mut application = Application {
+        controller: controller.0,
         renderer: Renderer::new()?,
         monitor: taskbar::monitor(controller.0, TASKBAR_CHANGED),
         taskbar: None,
@@ -280,6 +299,13 @@ pub fn run() -> Result<()> {
                 println!("taskbar recreated");
                 // A stopped monitor has already reported its error and hidden the widget.
                 let _ = application.monitor.remeasure.send(());
+            }
+            WM_TIMER if message.hwnd == controller.0 => {
+                // SAFETY: The timer was set on this window by this thread.
+                if let Err(error) = unsafe { KillTimer(Some(controller.0), RETRY_TIMER) } {
+                    eprintln!("cannot stop the retry timer: {error}");
+                }
+                application.update();
             }
             // SAFETY: `message` was filled in by GetMessageW.
             _ => unsafe {
