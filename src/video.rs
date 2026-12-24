@@ -31,11 +31,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, BSTR, Error, PCWSTR, Result};
 
+use crate::follow::{Change, Follower, Takeover, find_original};
 use crate::layout::Rect;
+use crate::media::MediaControl;
 use crate::overlay::client_area;
 use crate::taskbar::{ComApartment, notify};
 use crate::tray;
+use crate::youtube;
 
+const STEP_INTERVAL: Duration = Duration::from_millis(500);
 const PLAYER_SEARCH_INTERVAL: Duration = Duration::from_secs(2);
 const PLAYER_SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 const BROWSER_START_TIMEOUT: Duration = Duration::from_secs(15);
@@ -45,32 +49,20 @@ const OFFSCREEN_LEFT: i32 = 20_000;
 const BROWSER_WIDTH: i32 = 800;
 const BROWSER_HEIGHT: i32 = 640;
 
-/// Hosts whose pages contain the player that `find_player` looks for.
-const YOUTUBE_HOSTS: [&str; 5] = [
-    "www.youtube.com",
-    "youtube.com",
-    "m.youtube.com",
-    "music.youtube.com",
-    "youtu.be",
-];
+pub enum VideoChoice {
+    Link(String),
+    Clipboard,
+    /// Continue the video in the user's browser and pause it there.
+    TakeOver,
+    /// Repeat without sound what the user's browser plays.
+    Follow,
+}
 
 pub struct VideoRequest {
-    /// `None` plays the link on the clipboard.
-    pub url: Option<String>,
+    pub choice: VideoChoice,
     /// `None` uses Brave, or Edge when Brave is not installed.
     pub browser: Option<String>,
     pub is_muted: bool,
-}
-
-/// Returns `text` without surrounding whitespace if it is a link to YouTube.
-fn video_url(text: &str) -> Option<&str> {
-    let url = text.trim();
-    let host = url
-        .strip_prefix("https://")?
-        .split(['/', '?', '#'])
-        .next()?;
-    let is_single_link = !url.contains(|c: char| c.is_whitespace() || c.is_control());
-    (YOUTUBE_HOSTS.contains(&host) && is_single_link).then_some(url)
 }
 
 /// `window` is a raw handle because `HWND` cannot cross threads. `area` is the part of its client
@@ -83,6 +75,9 @@ pub struct VideoSource {
 
 pub enum VideoEvent {
     Player(VideoSource),
+    /// The browser closes, and another one will show the next video.
+    Loading,
+    FollowingEnded,
     /// The reason, worded for the user.
     Failed(String),
 }
@@ -114,9 +109,7 @@ impl Video {
                 let _ = event_sender.send(event);
                 notify(controller, message);
             };
-            match play(&request, &stop_requests, |source| {
-                report(VideoEvent::Player(source));
-            }) {
+            match play(&request, &stop_requests, report) {
                 Err(error) if error.code() != E_ABORT => {
                     eprintln!("video stopped: {error}");
                     report(VideoEvent::Failed(error.message()));
@@ -164,59 +157,162 @@ fn pause(stop_requests: &Receiver<()>, duration: Duration) -> Result<()> {
     }
 }
 
+/// How the video relates to the one in the user's browser.
+enum Relation {
+    Independent,
+    Takeover(Takeover),
+    Following(Follower),
+}
+
 fn play(
     request: &VideoRequest,
     stop_requests: &Receiver<()>,
-    report: impl Fn(VideoSource),
+    report: impl Fn(VideoEvent),
 ) -> Result<()> {
-    let clipboard = match &request.url {
-        Some(_) => None,
-        None => tray::clipboard_text()?,
-    };
-    let text = request.url.as_deref().or(clipboard.as_deref());
-    let url = text
-        .and_then(video_url)
-        .ok_or_else(|| Error::new(E_INVALIDARG, "找不到 YouTube 影片網址。請先複製影片網址。"))?;
     let _apartment = ComApartment::enter()?;
-    // Released once the player is found, because the browser is ready by then.
-    let mut focus_lock = FocusLock::acquire();
-    let browser = Browser::start(url, request, stop_requests)?;
     // SAFETY: COM is initialized; the interfaces are dropped before `_apartment`.
-    let (automation, is_player) = unsafe {
-        let automation: IUIAutomation =
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-        // Chromium exposes the CSS class list as the class name.
-        let is_player = automation.CreatePropertyConditionEx(
+    let automation: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }?;
+    let media = MediaControl::new()?;
+    let original = match request.choice {
+        VideoChoice::TakeOver | VideoChoice::Follow => Some(find_original(&automation, &media)?),
+        _ => None,
+    };
+    let (mut link, mut relation) = match (&request.choice, &original) {
+        (VideoChoice::Follow, Some(original)) => (
+            youtube::link_at(&original.video, original.position),
+            Relation::Following(Follower::new(original)),
+        ),
+        (_, Some(original)) => (
+            youtube::link_at(&original.video, original.position),
+            Relation::Takeover(Takeover::default()),
+        ),
+        (VideoChoice::Link(text), None) => (youtube_link(Some(text))?, Relation::Independent),
+        (_, None) => {
+            let text = tray::clipboard_text()?;
+            (youtube_link(text.as_deref())?, Relation::Independent)
+        }
+    };
+    loop {
+        // The user's browser already plays the sound of a followed video.
+        let is_muted = request.is_muted || matches!(relation, Relation::Following(_));
+        // Released once the player is found, because the browser is ready by then.
+        let focus_lock = FocusLock::acquire();
+        let browser = Browser::start(&link, request, is_muted, stop_requests)?;
+        let next = show(
+            &browser,
+            focus_lock,
+            &automation,
+            &media,
+            &mut relation,
+            stop_requests,
+            &report,
+        )?;
+        match next {
+            Some(next) => {
+                report(VideoEvent::Loading);
+                link = next;
+            }
+            None => return Ok(()),
+        }
+    }
+}
+
+fn youtube_link(text: Option<&str>) -> Result<String> {
+    text.and_then(youtube::link)
+        .map(Into::into)
+        .ok_or_else(|| Error::new(E_INVALIDARG, "找不到 YouTube 影片網址。請先複製影片網址。"))
+}
+
+/// Shows the video until another one should be played, and returns the link to that one.
+fn show(
+    browser: &Browser,
+    mut focus_lock: Option<FocusLock>,
+    automation: &IUIAutomation,
+    media: &MediaControl,
+    relation: &mut Relation,
+    stop_requests: &Receiver<()>,
+    report: impl Fn(VideoEvent),
+) -> Result<Option<String>> {
+    // Chromium exposes the CSS class list as the class name.
+    // SAFETY: `automation` belongs to this thread.
+    let is_player = unsafe {
+        automation.CreatePropertyConditionEx(
             UIA_ClassNamePropertyId,
             &VARIANT::from(BSTR::from("html5-video-player")),
             PropertyConditionFlags_MatchSubstring,
-        )?;
-        (automation, is_player)
-    };
+        )
+    }?;
     let start = Instant::now();
     let mut last = None;
+    let mut last_search: Option<Instant> = None;
     while browser.is_open() {
-        // Errors are expected while the page loads and when nothing matches yet.
-        if let Ok(area) = find_player(browser.window, &automation, &is_player)
-            && area.width() > 0
-            && area.height() > 0
-            && last != Some(area)
-        {
-            println!("player at {area:?}");
-            report(VideoSource {
-                window: browser.window.0 as isize,
-                area,
-            });
-            last = Some(area);
-            drop(focus_lock.take());
+        if last_search.is_none_or(|search| search.elapsed() >= PLAYER_SEARCH_INTERVAL) {
+            last_search = Some(Instant::now());
+            // Errors are expected while the page loads and when nothing matches yet.
+            if let Ok(area) = find_player(browser.window, automation, &is_player)
+                && area.width() > 0
+                && area.height() > 0
+                && last != Some(area)
+            {
+                println!("player at {area:?}");
+                report(VideoEvent::Player(VideoSource {
+                    window: browser.window.0 as isize,
+                    area,
+                }));
+                last = Some(area);
+                drop(focus_lock.take());
+            }
         }
         // Without a picture the user could neither see nor close the video.
         if last.is_none() && start.elapsed() > PLAYER_SEARCH_TIMEOUT {
             return Err(Error::new(E_FAIL, "網頁上找不到影片播放器。"));
         }
-        pause(stop_requests, PLAYER_SEARCH_INTERVAL)?;
+        if last.is_some() {
+            // A command can fail while a page changes, so the next round tries again.
+            match step(relation, automation, media) {
+                Ok(Change::None) => {}
+                Ok(Change::Video { video, position }) => {
+                    println!("following another video");
+                    return Ok(Some(youtube::link_at(&video, position)));
+                }
+                Ok(Change::Closed { position }) => {
+                    println!("the followed video was closed");
+                    let next = match (&relation, position) {
+                        (Relation::Following(follower), Some(position)) => {
+                            Some(youtube::link_at(follower.video(), position))
+                        }
+                        _ => None,
+                    };
+                    *relation = Relation::Independent;
+                    report(VideoEvent::FollowingEnded);
+                    // Starting again is the only way to turn the sound on.
+                    return Ok(next);
+                }
+                Err(error) => eprintln!("cannot follow the browser: {error}"),
+            }
+        }
+        pause(stop_requests, STEP_INTERVAL)?;
     }
     Err(Error::new(E_FAIL, "影片瀏覽器已被關閉。"))
+}
+
+fn step(
+    relation: &mut Relation,
+    automation: &IUIAutomation,
+    media: &MediaControl,
+) -> Result<Change> {
+    match relation {
+        Relation::Independent => {}
+        Relation::Takeover(takeover) => {
+            if takeover.step(media)? {
+                println!("took over the browser's video");
+                *relation = Relation::Independent;
+            }
+        }
+        Relation::Following(follower) => return follower.step(automation, media),
+    }
+    Ok(Change::None)
 }
 
 /// Keeps the browser from taking the keyboard focus when it starts. Otherwise the user would type
@@ -311,7 +407,12 @@ struct Browser {
 }
 
 impl Browser {
-    fn start(url: &str, request: &VideoRequest, stop_requests: &Receiver<()>) -> Result<Self> {
+    fn start(
+        url: &str,
+        request: &VideoRequest,
+        is_muted: bool,
+        stop_requests: &Receiver<()>,
+    ) -> Result<Self> {
         let profile = std::env::temp_dir().join(format!("barlens-video-{}", std::process::id()));
         let executable = match &request.browser {
             Some(name) => find_browser(name)?,
@@ -332,7 +433,7 @@ impl Browser {
                 "--disable-backgrounding-occluded-windows",
                 "--disable-renderer-backgrounding",
             ]);
-        if request.is_muted {
+        if is_muted {
             command.arg("--mute-audio");
         }
         let process = command.arg(format!("--app={url}")).spawn()?;
@@ -465,35 +566,4 @@ fn find_browser(name: &str) -> Result<PathBuf> {
         .map(|folder| PathBuf::from(folder).join(relative))
         .find(|path| path.is_file())
         .ok_or_else(|| Error::new(E_FAIL, "找不到瀏覽器。請安裝 Brave 或 Edge。"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn accepts_youtube_links() {
-        for url in [
-            "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
-            "https://youtu.be/aqz-KE-bpKQ?t=5",
-        ] {
-            assert_eq!(video_url(&format!(" {url}\r\n")), Some(url));
-        }
-    }
-
-    #[test]
-    fn rejects_everything_else_on_the_clipboard() {
-        for text in [
-            "",
-            "some text",
-            "http://www.youtube.com/watch?v=1",
-            "https://example.com/?u=https://www.youtube.com/watch",
-            "https://www.youtube.com@example.com/watch",
-            "https://www.youtube.com.example.com/watch",
-            "https://youtu.be/1 --load-extension=C:/x",
-            "https://youtu.be/1\nhttps://youtu.be/2",
-        ] {
-            assert_eq!(video_url(text), None, "{text}");
-        }
-    }
 }

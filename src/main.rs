@@ -1,6 +1,8 @@
 mod dwm_probe;
+mod follow;
 mod host;
 mod layout;
+mod media;
 mod overlay;
 mod platform;
 mod render;
@@ -8,10 +10,11 @@ mod taskbar;
 mod tray;
 mod video;
 mod watchdog;
+mod youtube;
 
 use std::process::ExitCode;
 
-use crate::video::VideoRequest;
+use crate::video::{VideoChoice, VideoRequest};
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().collect();
@@ -41,7 +44,7 @@ fn main() -> ExitCode {
         dwm_probe::run()
     } else if let Some(url) = value_of("--video") {
         host::run(Some(VideoRequest {
-            url: Some(url.into()),
+            choice: VideoChoice::Link(url.into()),
             browser: value_of("--browser").map(Into::into),
             is_muted: has_flag("--mute"),
         }))
