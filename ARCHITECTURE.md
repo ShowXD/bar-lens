@@ -44,35 +44,21 @@
 
 ### 2. Widget 不知道自己在哪種視窗裡
 
-Widget 只宣告需求，由 Widget Host 層選擇 Host。以下是介面草案，實際簽章在實作時決定：
+Embedded Host 與 Overlay Host 共用 `WidgetHost`（`src/host.rs`）：
 
 ```rust
-/// Widget 宣告的需求。
-enum HostRequirement {
-    /// 任一種 Host 都能顯示，優先使用 Embedded。
-    AnySurface,
-    /// 需要系統合成的即時縮圖，只有 Overlay 能滿足。
-    LiveThumbnail,
-}
-
-trait WidgetHost {
-    /// 可用的尺寸、DPI 與主題。
-    fn environment(&self) -> HostEnvironment;
-    /// 顯示 Widget 繪製完成的畫面。
-    fn present(&mut self, frame: &Frame) -> Result<()>;
-    /// 支援時回傳不透明的縮圖插槽；Embedded Host 一律回傳 None。
-    fn thumbnail_slot(&mut self) -> Option<&mut ThumbnailSlot>;
-    fn set_visible(&mut self, is_visible: bool);
+pub trait WidgetHost {
+    /// Shows the window at `area`, which is relative to the taskbar.
+    fn show(&mut self, taskbar: &Taskbar, area: Rect) -> Result<()>;
+    fn hide(&self);
 }
 ```
 
-- `HWND`、視窗類別與 `SetParent` 都不會出現在 Widget 看得到的介面。
-- 位置由 Taskbar Layout 計算，再交給 Host。Widget 只收到可用尺寸。
+- 位置由 Taskbar Layout 計算，再交給 Host。兩種 Host 都收到相對於工作列的位置，Overlay Host 自行換算成螢幕座標。
 - 靠左或靠右定位只影響 Taskbar Layout，Host 與 Widget 都不需要修改。見 [定位](#定位)。
-- Host 重建後會重新提供環境，Widget 保留自己的資料並重畫。
-- 兩種 Host 都有實際用途，這個抽象不是為了假想的擴充而存在。
-
-Phase 1 只實作 Embedded Host；Overlay 只存在於 DWM 測試程式。共同 trait 在 Phase 2 有第二個實作時才定案，但 Phase 1 就必須遵守上述的耦合限制。
+- 內容不經過這個介面：Embedded Host 顯示繪製完成的畫面，Overlay Host 顯示 DWM Thumbnail。
+- Widget 本身的介面尚未定案，等 Phase 3 有真正的 Widget 時再決定。`HWND`、視窗類別與 `SetParent` 都不得出現在 Widget 看得到的介面。
+- 多個元件由右至左依序取得空間，影片優先，因此空間不足時先縮小、再隱藏另一個元件。
 
 ### 3. 控制視窗獨立於元件視窗
 
@@ -213,11 +199,12 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
   - 預設參數：頁面變成 `hidden`，影片停止更新，縮圖全黑。
   - 加上 `--disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows --disable-renderer-backgrounding`：頁面維持 `visible`，影片約 30 fps，縮圖持續更新。沒有逐一確認哪個參數是必要的，這些參數也可能隨 Edge 版本改變。
   - 以 Brave 159.1.101.67、相同參數與全新設定檔播放一部 YouTube 公開影片（480×320、靜音、未登入）：約 40 秒內縮圖持續更新，沒有看到廣告。只測一部影片，不能推論所有影片都沒有廣告。9 個程序合計 private memory 約 709 MB，CPU 約單核心 8%；GPU 未量測。
-  - 測試模式 `--probe-video` 以 UI Automation 尋找 class name 含 `html5-video-player` 的元素，只顯示播放器，再置中裁成縮圖比例。這是 YouTube 網頁的內部名稱，不是公開契約；其他網站需要另外處理。
+  - `--video <網址>` 以 UI Automation 尋找 class name 含 `html5-video-player` 的元素，只顯示播放器，再置中裁成縮圖比例。這是 YouTube 網頁的內部名稱，不是公開契約；其他網站需要另外處理。
+  - 啟動、尋找播放器與關閉瀏覽器都在同一個工作執行緒進行，因為每一步都可能等待數秒，在 UI thread 執行會被監看程序誤判為卡住。30 秒內找不到播放器就關閉瀏覽器，避免留下看不到也關不掉的影片。
   - 瀏覽器放進 `KILL_ON_JOB_CLOSE` 的 job object，BarLens 結束或當掉時會一起關閉。當掉時暫時設定檔會留在 `%TEMP%`。
   - 以系統管理員權限執行時，Chromium 會結束原本的程序（`[推論]` 自行降權重啟），因此無法使用，BarLens 會顯示訊息後結束。
   - 這種方式播放的是一般網頁，不使用內嵌播放器 API。聲音、登入、受 DRM 保護的內容、長時間播放，以及服務條款是否允許 `[未驗證]`。廣告是否封鎖由使用者的瀏覽器決定，BarLens 不處理；也不下載影片或繞過內容保護。
-- **Overlay 會被工作列蓋住。** 工作列也是置頂視窗，使用時會移到縮圖前面；開始功能表開啟期間層級更高，一般的置頂視窗無法超過 `[實測]`（E1，2026-12-24）。測試模式每 0.5 秒把縮圖移回最前面，所以只有層級 6 期間看不到縮圖。
+- **Overlay 會被工作列蓋住。** 工作列也是置頂視窗，使用時會移到縮圖前面；開始功能表開啟期間層級更高，一般的置頂視窗無法超過 `[實測]`（E1，2026-12-24）。BarLens 每 0.5 秒把縮圖移回最前面，所以只有層級 6 期間看不到縮圖。
 - 縮圖維持置頂，也可能蓋在全螢幕程式上 `[推論]`。Phase 2 的 Overlay Host 必須在全螢幕與工作列自動隱藏時隱藏縮圖。
 - 先用可持續更新的本機測試視窗確認 API 行為，再測試 YouTube，避免把瀏覽器的節流或內容保護誤認為 DWM 的限制。
 - Windows Graphics Capture 是備案。移除擷取邊框需要使用者同意，並在 package manifest 宣告 `graphicsCaptureWithoutBorder`。`[文件]` [IsBorderRequired](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired) 未封裝的 Portable EXE 因此可能無法移除邊框 `[推論]`。

@@ -1,13 +1,16 @@
 mod dwm_probe;
 mod host;
 mod layout;
+mod overlay;
 mod platform;
 mod render;
 mod taskbar;
-mod video_probe;
+mod video;
 mod watchdog;
 
 use std::process::ExitCode;
+
+use crate::video::VideoRequest;
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().collect();
@@ -35,14 +38,11 @@ fn main() -> ExitCode {
     }
     let outcome = if has_flag("--probe-dwm") {
         dwm_probe::run()
-    } else if has_flag("--probe-video") {
-        video_probe::run(
-            value_of("--probe-video").unwrap_or_default(),
-            value_of("--browser").unwrap_or("brave"),
-            has_flag("--mute"),
-        )
+    } else if let Some(url) = value_of("--video") {
+        VideoRequest::new(url, value_of("--browser"), has_flag("--mute"))
+            .and_then(|request| host::run(Some(request)))
     } else {
-        host::run()
+        host::run(None)
     };
     if let Err(error) = outcome {
         eprintln!("BarLens stopped: {error}");

@@ -32,35 +32,82 @@ pub struct TaskbarGeometry {
     pub obstacles: Vec<Rect>,
 }
 
-/// Places the widget left of the notification area, or returns `None` when it does not fit.
-pub fn place_widget(taskbar: &TaskbarGeometry) -> Option<Rect> {
-    let to_pixels = |dip: i32| dip * taskbar.dpi as i32 / 96;
-    let gap = to_pixels(GAP_DIP);
-    // An obstacle reaching into the notification area leaves no room, so the widget hides.
-    let last_obstacle_right = taskbar
-        .obstacles
-        .iter()
-        .filter(|obstacle| obstacle.left < taskbar.notification_left - ROUNDING_PIXELS)
-        .map(|obstacle| obstacle.right)
-        .max()
-        .unwrap_or(0);
+/// The free part of the taskbar left of the notification area. Widgets take their places from
+/// right to left, so the first one gets its room before the others.
+pub struct FreeSpace {
+    left: i32,
+    right: i32,
+    height: i32,
+    dpi: u32,
+}
 
-    let right = taskbar.notification_left - gap;
-    let available = right - (last_obstacle_right + gap);
-    if available < to_pixels(MINIMUM_WIDTH_DIP) {
-        return None;
+impl FreeSpace {
+    pub fn beside_notification_area(taskbar: &TaskbarGeometry) -> Self {
+        // An obstacle reaching into the notification area leaves no room, so every widget hides.
+        let last_obstacle_right = taskbar
+            .obstacles
+            .iter()
+            .filter(|obstacle| obstacle.left < taskbar.notification_left - ROUNDING_PIXELS)
+            .map(|obstacle| obstacle.right)
+            .max()
+            .unwrap_or(0);
+        let gap = to_pixels(GAP_DIP, taskbar.dpi);
+        Self {
+            left: last_obstacle_right + gap,
+            right: taskbar.notification_left - gap,
+            height: taskbar.height,
+            dpi: taskbar.dpi,
+        }
     }
-    Some(Rect {
-        left: right - available.min(to_pixels(PREFERRED_WIDTH_DIP)),
-        top: 0,
-        right,
-        bottom: taskbar.height,
-    })
+
+    /// A 16:9 area of the taskbar's height, or `None` when it does not fit.
+    pub fn take_video(&mut self) -> Option<Rect> {
+        let width = self.height * 16 / 9;
+        self.take(width, width)
+    }
+
+    /// An area for a widget that can shrink, or `None` when it does not fit.
+    pub fn take_widget(&mut self) -> Option<Rect> {
+        self.take(
+            to_pixels(MINIMUM_WIDTH_DIP, self.dpi),
+            to_pixels(PREFERRED_WIDTH_DIP, self.dpi),
+        )
+    }
+
+    fn take(&mut self, minimum_width: i32, preferred_width: i32) -> Option<Rect> {
+        let available = self.right - self.left;
+        if available < minimum_width {
+            return None;
+        }
+        let area = Rect {
+            left: self.right - available.min(preferred_width),
+            top: 0,
+            right: self.right,
+            bottom: self.height,
+        };
+        self.right = area.left - to_pixels(GAP_DIP, self.dpi);
+        Some(area)
+    }
+}
+
+pub fn to_pixels(dip: i32, dpi: u32) -> i32 {
+    dip * dpi as i32 / 96
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn place_widget(taskbar: &TaskbarGeometry) -> Option<Rect> {
+        FreeSpace::beside_notification_area(taskbar).take_widget()
+    }
+
+    /// The horizontal extent of the video and of the widget.
+    fn place_both(taskbar: &TaskbarGeometry) -> [Option<(i32, i32)>; 2] {
+        let mut space = FreeSpace::beside_notification_area(taskbar);
+        [space.take_video(), space.take_widget()]
+            .map(|area| area.map(|area| (area.left, area.right)))
+    }
 
     fn taskbar(dpi: u32, last_button_right: i32, notification_left: i32) -> TaskbarGeometry {
         let button = |left, right| Rect {
@@ -116,5 +163,20 @@ mod tests {
     #[test]
     fn hides_when_an_obstacle_reaches_the_notification_area() {
         assert_eq!(place_widget(&taskbar(96, 1700, 1697)), None);
+    }
+
+    #[test]
+    fn places_the_widget_left_of_the_video() {
+        let areas = place_both(&taskbar(96, 1335, 1697));
+        assert_eq!(areas, [Some((1604, 1689)), Some((1396, 1596))]);
+    }
+
+    #[test]
+    fn shrinks_and_hides_the_widget_before_the_video() {
+        let areas = place_both(&taskbar(96, 1450, 1697));
+        assert_eq!(areas, [Some((1604, 1689)), Some((1458, 1596))]);
+        let areas = place_both(&taskbar(96, 1500, 1697));
+        assert_eq!(areas, [Some((1604, 1689)), None]);
+        assert_eq!(place_both(&taskbar(96, 1600, 1697)), [None, None]);
     }
 }

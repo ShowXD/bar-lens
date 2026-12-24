@@ -4,27 +4,23 @@
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, E_FAIL, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
-    DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DwmRegisterThumbnail, DwmUnregisterThumbnail,
-    DwmUpdateThumbnailProperties,
-};
 use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, DC_BRUSH, FillRect, GetDC, GetPixel, GetStockObject, HBRUSH, ReleaseDC,
     SetDCBrushColor, TextOutW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_STYLE, GetClientRect, GetWindowRect,
-    MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_MINIMIZE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SetParent, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NULL, WNDCLASSW, WS_CHILD,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    DefWindowProcW, DispatchMessageW, GWL_STYLE, GetClientRect, GetWindowRect, MSG, PM_REMOVE,
+    PeekMessageW, RegisterClassW, SW_MINIMIZE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, WINDOW_EX_STYLE, WM_NULL, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
 use crate::host::Window;
-use crate::layout::{self, Rect};
+use crate::layout::{FreeSpace, Rect};
+use crate::overlay::{Thumbnail, client_area, create_window};
 use crate::taskbar;
 
 const PROBE_CLASS: PCWSTR = w!("BarLensProbe");
@@ -38,45 +34,6 @@ const STILL_COLOR: COLORREF = rgb(0, 0, 255);
 
 const fn rgb(red: u32, green: u32, blue: u32) -> COLORREF {
     COLORREF(red | green << 8 | blue << 16)
-}
-
-pub struct Thumbnail(isize);
-
-impl Thumbnail {
-    pub fn register(destination: HWND, source: HWND) -> Result<Self> {
-        // SAFETY: Both handles are passed by value and validated by DWM.
-        unsafe { DwmRegisterThumbnail(destination, source) }.map(Self)
-    }
-
-    /// Fills `destination` with `source_area`, or with the whole client area when it is `None`.
-    pub fn show(&self, destination: RECT, source_area: Option<RECT>) -> Result<()> {
-        let mut properties = DWM_THUMBNAIL_PROPERTIES {
-            dwFlags: DWM_TNP_RECTDESTINATION
-                | DWM_TNP_OPACITY
-                | DWM_TNP_VISIBLE
-                | DWM_TNP_SOURCECLIENTAREAONLY,
-            rcDestination: destination,
-            opacity: u8::MAX,
-            fVisible: true.into(),
-            fSourceClientAreaOnly: true.into(),
-            ..Default::default()
-        };
-        if let Some(area) = source_area {
-            properties.dwFlags |= DWM_TNP_RECTSOURCE;
-            properties.rcSource = area;
-        }
-        // SAFETY: The thumbnail is registered and `properties` outlives the call.
-        unsafe { DwmUpdateThumbnailProperties(self.0, &properties) }
-    }
-}
-
-impl Drop for Thumbnail {
-    fn drop(&mut self) {
-        // SAFETY: The thumbnail was registered by this process and is released once.
-        if let Err(error) = unsafe { DwmUnregisterThumbnail(self.0) } {
-            eprintln!("cannot unregister the thumbnail: {error}");
-        }
-    }
 }
 
 /// The left half changes color every frame; the right half stays blue and shows the frame number.
@@ -188,34 +145,6 @@ unsafe extern "system" fn procedure(
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
-pub fn create_window(
-    class: PCWSTR,
-    extended_style: WINDOW_EX_STYLE,
-    style: WINDOW_STYLE,
-    area: Rect,
-    owner: Option<HWND>,
-) -> Result<Window> {
-    // SAFETY: The class is registered and `owner` is validated by the system.
-    unsafe {
-        let window = Window(CreateWindowExW(
-            extended_style,
-            class,
-            w!("BarLens DWM probe"),
-            style,
-            area.left,
-            area.top,
-            area.width(),
-            area.height(),
-            owner,
-            None,
-            Some(GetModuleHandleW(None)?.into()),
-            None,
-        )?);
-        let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
-        Ok(window)
-    }
-}
-
 fn create_source() -> Result<Source> {
     let area = Rect {
         left: 200,
@@ -234,13 +163,6 @@ fn create_source() -> Result<Source> {
         frame: 0,
         next_frame: Instant::now(),
     })
-}
-
-pub fn client_area(window: HWND) -> Result<RECT> {
-    let mut area = RECT::default();
-    // SAFETY: `area` is a valid output pointer.
-    unsafe { GetClientRect(window, &mut area) }?;
-    Ok(area)
 }
 
 fn report(destination: &str, case: &str, outcome: Result<String>) {
@@ -371,7 +293,7 @@ fn probe_popup(
 }
 
 /// Returns the taskbar and the screen area for a 16:9 picture on it. Blocks while measuring.
-pub fn taskbar_area() -> Result<(HWND, Rect)> {
+fn taskbar_area() -> Result<(HWND, Rect)> {
     // The probe waits for the measurement, so the monitor needs no window to notify.
     let monitor = taskbar::monitor(HWND::default(), WM_NULL);
     let taskbar = monitor
@@ -380,15 +302,15 @@ pub fn taskbar_area() -> Result<(HWND, Rect)> {
         .ok()
         .flatten()
         .ok_or_else(|| Error::new(E_FAIL, "the taskbar could not be measured"))?;
-    let place = layout::place_widget(&taskbar.geometry)
+    let place = FreeSpace::beside_notification_area(&taskbar.geometry)
+        .take_video()
         .ok_or_else(|| Error::new(E_FAIL, "no room on the taskbar"))?;
     let taskbar = HWND(taskbar.window as *mut _);
     let mut bounds = RECT::default();
     // SAFETY: `bounds` is a valid output pointer.
     unsafe { GetWindowRect(taskbar, &mut bounds) }?;
-    let width = place.height() * 16 / 9;
     let area = Rect {
-        left: bounds.left + place.right - width.min(place.width()),
+        left: bounds.left + place.left,
         top: bounds.top,
         right: bounds.left + place.right,
         bottom: bounds.top + place.height(),

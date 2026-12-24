@@ -1,7 +1,7 @@
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{ERROR_INVALID_WINDOW_HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
@@ -53,7 +53,16 @@ pub fn monitor(controller: HWND, message: u32) -> TaskbarMonitor {
     TaskbarMonitor { remeasure, changes }
 }
 
-struct ComApartment;
+/// Keeps COM initialized on a worker thread that owns no windows.
+pub struct ComApartment(());
+
+impl ComApartment {
+    pub fn enter() -> Result<Self> {
+        // SAFETY: Balanced by Drop. Every caller is a thread that has not used COM before.
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
+        Ok(Self(()))
+    }
+}
 
 impl Drop for ComApartment {
     fn drop(&mut self) {
@@ -62,7 +71,7 @@ impl Drop for ComApartment {
     }
 }
 
-fn notify(controller: isize, message: u32) {
+pub fn notify(controller: isize, message: u32) {
     // SAFETY: Posting to a stale handle fails without side effects.
     let posted = unsafe {
         PostMessageW(
@@ -72,7 +81,10 @@ fn notify(controller: isize, message: u32) {
             LPARAM(0),
         )
     };
-    if let Err(error) = posted {
+    // The controller is gone while BarLens quits.
+    if let Err(error) = posted
+        && error.code() != ERROR_INVALID_WINDOW_HANDLE.to_hresult()
+    {
         eprintln!("cannot notify the UI thread: {error}");
     }
 }
@@ -83,9 +95,7 @@ fn run(
     remeasure_requests: &Receiver<()>,
     changes: &Sender<Option<Taskbar>>,
 ) -> Result<()> {
-    // SAFETY: First COM call on this thread, which owns no windows; balanced by ComApartment.
-    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
-    let _apartment = ComApartment;
+    let _apartment = ComApartment::enter()?;
     // SAFETY: COM is initialized; the interfaces are dropped before `_apartment`.
     let (automation, obstacle_condition, cache) = unsafe {
         let automation: IUIAutomation =
@@ -166,7 +176,7 @@ fn landmarks() -> [Option<(isize, RECT)>; 3] {
     })
 }
 
-fn window_rect(window: HWND) -> Result<RECT> {
+pub fn window_rect(window: HWND) -> Result<RECT> {
     let mut rect = RECT::default();
     // SAFETY: `rect` is a valid output pointer.
     unsafe { GetWindowRect(window, &mut rect) }?;
