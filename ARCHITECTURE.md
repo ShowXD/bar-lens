@@ -149,6 +149,8 @@ Windows Platform（唯一含 unsafe 的層）
 2. 呼叫 `SetParent` 前先清除 `WS_POPUP` 並設定 `WS_CHILD`，因為 `SetParent` 不會自行修改這兩個樣式。`[文件]` [SetParent](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setparent)
 3. 呼叫後以 `GetParent` 確認結果。原父視窗是桌面時，`SetParent` 的回傳值不能單獨用來判斷成敗 `[推論]`。
 
+開啟開始功能表後，Windows 會把 `Shell_TrayWnd` 的視窗層級（未公開的 `GetWindowBand`）由 1 提高到 6，關閉後不一定立即恢復。這段期間 `SetParent` 回傳 `0x80070057`，直接以工作列為父視窗呼叫 `CreateWindowEx` 則回傳 `0x80070005`；已掛載的子視窗不受影響 `[實測]`（E1，2026-12-24）。因此掛載失敗後每秒重試，不改用其他方式繞過。
+
 `Shell_TrayWnd` 這個類別名稱以及把它當父視窗的做法，都不是公開契約。TrafficMonitor 與 ComposeWindowsTaskBar 採用相同做法，表示不需要 DLL Injection 也能做到 `[推論]`。
 
 ### DPI
@@ -344,7 +346,7 @@ Provider 介面只輸出正規化資料，不外洩供應商的欄位名稱。�
 | `TaskbarCreated` 只送給 top-level window | `[文件]` |
 | 工作列結構與尺寸 | `[實測]` 只限 E1 |
 | 不用 DLL Injection 即可嵌入 | `[實測]` 只限 E1 |
-| 自動隱藏、全螢幕時隨工作列隱藏 | `[推論]` |
+| 自動隱藏、全螢幕時隨工作列隱藏 | `[實測]` 只限 E1；全螢幕只用測試視窗驗證 |
 | UI thread 卡住對工作列的影響 | `[推論]`，程度未知 |
 | Native host 由瀏覽器以獨立程序啟動 | `[文件]` |
 | Browser Companion 的影音傳輸方式 | `[未驗證]` |
