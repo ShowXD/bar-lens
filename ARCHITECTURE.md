@@ -141,13 +141,13 @@ Windows Platform（唯一含 unsafe 的層）
 - UI Automation 的物件在 worker 內建立、使用與釋放，並在釋放之後才呼叫 `CoUninitialize`。只有純數值的矩形會離開該執行緒。
 - 跨程序的父子視窗在技術上合法，但會隱含連結雙方執行緒的輸入佇列，後果不易掌控。[Raymond Chen](https://devblogs.microsoft.com/oldnewthing/?p=4683) 因此 BarLens 的 UI thread 卡住時，工作列也可能受影響 `[推論]`，實際程度由 Phase 1 的阻塞測試確認。
 
-BarLens 啟動時會以 `--watch` 帶起另一個 BarLens 程序，每 0.5 秒確認 UI thread 能回應訊息，連續兩次各 1 秒沒有回應就強制結束。原因是 UI thread 卡住時，工作列的點擊也會卡住（見[總表](#相容性結論總表)）。監看程序必須是獨立程序，不能擁有工作列的子視窗。
+BarLens 啟動時會以 `--watch` 帶起另一個 BarLens 程序，每 0.5 秒確認 UI thread 能回應訊息，連續兩次各 1 秒沒有回應就強制結束。監看程序必須是獨立程序，不能擁有工作列的子視窗。
 
 ## 工作列整合
 
 ### 掛載順序
 
-1. 建立視窗時帶 `WS_EX_NOACTIVATE`、`WS_EX_TOOLWINDOW`、`WS_EX_LAYERED`。
+1. 建立視窗時帶 `WS_EX_NOACTIVATE`、`WS_EX_TOOLWINDOW`、`WS_EX_LAYERED`、`WS_EX_TRANSPARENT`。最後一項讓滑鼠穿透到工作列，避免 UI thread 卡住時連帶卡住工作列的點擊；因此 Embedded Host 的元件目前不能接收點擊。
 2. 呼叫 `SetParent` 前先清除 `WS_POPUP` 並設定 `WS_CHILD`，因為 `SetParent` 不會自行修改這兩個樣式。`[文件]` [SetParent](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setparent)
 3. 呼叫後以 `GetParent` 確認結果。原父視窗是桌面時，`SetParent` 的回傳值不能單獨用來判斷成敗 `[推論]`。
 
@@ -361,7 +361,7 @@ Provider 介面只輸出正規化資料，不外洩供應商的欄位名稱。�
 | 工作列結構與尺寸 | `[實測]` 只限 E1 |
 | 不用 DLL Injection 即可嵌入 | `[實測]` 只限 E1 |
 | 自動隱藏、全螢幕時隨工作列隱藏 | `[實測]` 只限 E1；全螢幕只用測試視窗驗證 |
-| UI thread 卡住時，工作列仍回應訊息，但點擊會延遲到 UI thread 恢復 | `[實測]` 只限 E1，點擊只測一次 |
+| UI thread 卡住時，點過元件之後，工作列的點擊會延遲；滑鼠穿透的元件不會 | `[實測]` 只限 E1，每種情況只測一至兩次 |
 | Native host 由瀏覽器以獨立程序啟動 | `[文件]` |
 | Browser Companion 的影音傳輸方式 | `[未驗證]` |
 | 工作列的 DPI Awareness Context | `[實測]` 只限 E1、96 DPI |

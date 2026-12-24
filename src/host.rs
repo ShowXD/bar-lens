@@ -2,11 +2,11 @@ use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GA_PARENT, GWL_STYLE,
-    GetAncestor, GetMessageW, HWND_TOP, IsWindow, KillTimer, MA_NOACTIVATE, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SetParent, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, WM_APP, WM_CLOSE, WM_MOUSEACTIVATE, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
-    WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetAncestor, GetMessageW, HWND_TOP, IsWindow, KillTimer, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetParent,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
@@ -61,8 +61,10 @@ impl EmbeddedHost {
         let parent = HWND(taskbar as *mut _);
         // SAFETY: The class is registered; `parent` may be stale, in which case SetParent fails.
         unsafe {
+            // WS_EX_TRANSPARENT lets clicks through to the taskbar. After a click on the widget
+            // itself, a hung UI thread would block every click on the taskbar.
             let window = Window(CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT,
                 WIDGET_CLASS,
                 w!("BarLens"),
                 WS_POPUP,
@@ -231,9 +233,6 @@ unsafe extern "system" fn widget_procedure(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if message == WM_MOUSEACTIVATE {
-        return LRESULT(MA_NOACTIVATE as isize);
-    }
     // SAFETY: Forwards the unmodified arguments received from the system.
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
