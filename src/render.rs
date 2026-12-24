@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -30,6 +30,7 @@ const ICON_FONT: PCWSTR = w!("Segoe Fluent Icons");
 const STALE_OPACITY: f32 = 0.45;
 /// Keeps the chart readable on top of the texts.
 const TEXT_OPACITY: f32 = 0.6;
+const TEXT_LINE_HEIGHT: f32 = 15.0;
 
 /// As 0xRRGGBB.
 struct Colors {
@@ -56,6 +57,7 @@ pub struct Appearance {
     pub height: i32,
     pub dpi: u32,
     pub is_light: bool,
+    pub is_hovered: bool,
 }
 
 pub struct Renderer {
@@ -234,39 +236,39 @@ impl Renderer {
         };
 
         // The chart is drawn on top of the texts.
-        let is_known = card.price.is_some();
-        let line_height = 14.0;
-        let mut top = (height - line_height * if is_known { 3.0 } else { 2.0 }) / 2.0;
-        for (text, size, color) in [
-            (card.name, 11.0, colors.neutral),
-            (
-                card.price.as_deref().unwrap_or("—"),
-                13.0,
-                color_of(card.trend),
-            ),
-            (
-                card.change.as_deref().unwrap_or_default(),
-                11.0,
-                color_of(card.trend),
-            ),
+        let (second, size) = match (&card.price, &card.change) {
+            (None, _) => ("—".into(), 13.0),
+            (Some(price), None) => (price.clone(), 13.0),
+            (Some(_), Some(change)) if !appearance.is_hovered => (change.clone(), 13.0),
+            // Smaller, because both have to fit into the narrowest widget.
+            (Some(price), Some(change)) => (format!("{price} {change}"), 10.0),
+        };
+        let text_opacity = if appearance.is_hovered {
+            1.0
+        } else {
+            TEXT_OPACITY
+        };
+        let middle = height / 2.0;
+        for (text, size, color, top) in [
+            (card.name, 11.0, colors.neutral, middle - TEXT_LINE_HEIGHT),
+            (&second, size, color_of(card.trend), middle),
         ] {
             let area = D2D_RECT_F {
-                left: 2.0,
+                left: 0.0,
                 top,
                 right: width,
-                bottom: top + line_height,
+                bottom: top + TEXT_LINE_HEIGHT,
             };
-            let brush = brush(color, TEXT_OPACITY * opacity)?;
+            let brush = brush(color, text_opacity * opacity)?;
             self.draw_text(
                 target,
                 text,
                 TEXT_FONT,
                 size,
                 area,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
                 &brush,
             )?;
-            top += line_height;
         }
 
         let chart = D2D_RECT_F {
@@ -494,20 +496,21 @@ mod tests {
         let (cell_width, cell_height) = (200, 76);
         let mut gallery = vec![[0u8; 4]; (columns * cell_width * rows * cell_height) as usize];
         let styles = [
-            (false, 120, 96),
-            (true, 120, 96),
-            (false, 96, 96),
-            (true, 96, 96),
-            (false, 120, 144),
-            (true, 120, 144),
+            (false, 120, 96, false),
+            (false, 120, 96, true),
+            (true, 120, 96, false),
+            (true, 120, 96, true),
+            (false, 96, 96, true),
+            (false, 120, 144, true),
         ];
-        for (column, (is_light, width_dip, dpi)) in styles.into_iter().enumerate() {
+        for (column, (is_light, width_dip, dpi, is_hovered)) in styles.into_iter().enumerate() {
             for (row, card) in cards().iter().enumerate() {
                 let appearance = Appearance {
                     width: width_dip * dpi as i32 / 96,
                     height: 48 * dpi as i32 / 96,
                     dpi,
                     is_light,
+                    is_hovered,
                 };
                 let canvas = Canvas::new(appearance.width, appearance.height).unwrap();
                 renderer.draw(&canvas, appearance, card).unwrap();

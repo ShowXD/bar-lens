@@ -1,15 +1,16 @@
 use std::sync::mpsc::TryRecvError;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GA_PARENT, GWL_STYLE,
-    GetAncestor, GetMessageW, HWND_TOP, IsWindow, KillTimer, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetParent,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE,
-    WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GA_PARENT, GA_ROOT,
+    GWL_STYLE, GetAncestor, GetCursorPos, GetMessageW, GetWindowRect, HWND_TOP, IsWindow,
+    IsWindowVisible, KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetParent, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_LBUTTONUP,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
@@ -41,6 +42,8 @@ const OPEN_MENU: u32 = WM_APP + 4;
 const TRAY_ICON_USED: u32 = WM_APP + 5;
 
 const INSTRUMENT_SETTING: &str = "Instrument";
+const HOVER_TIMER: usize = 3;
+const HOVER_INTERVAL_MILLISECONDS: u32 = 200;
 const CHART_TIMER: usize = 2;
 const CHART_INTERVAL_MILLISECONDS: u32 = 10_000;
 
@@ -138,8 +141,26 @@ impl EmbeddedHost {
             height: area.height(),
             dpi,
             is_light: platform::is_light_taskbar(),
+            is_hovered: self.is_hovered(),
         };
         self.draw_card(renderer, appearance, card)
+    }
+
+    /// Whether the mouse points at the widget. The widget lets the mouse through to the taskbar, so
+    /// Windows does not tell.
+    fn is_hovered(&self) -> bool {
+        let mut pointer = POINT::default();
+        let mut area = RECT::default();
+        // SAFETY: Both are valid output pointers, and stale windows only make the calls fail.
+        unsafe {
+            GetCursorPos(&mut pointer).is_ok()
+                && IsWindowVisible(self.window.0).as_bool()
+                && GetWindowRect(self.window.0, &mut area).is_ok()
+                && (area.left..area.right).contains(&pointer.x)
+                && (area.top..area.bottom).contains(&pointer.y)
+                // Something else can cover the taskbar.
+                && GetAncestor(WindowFromPoint(pointer), GA_ROOT).0 as isize == self.taskbar
+        }
     }
 
     fn draw_card(&mut self, renderer: &Renderer, appearance: Appearance, card: Card) -> Result<()> {
@@ -267,9 +288,22 @@ impl Application {
         let card = self.card();
         if let Some(host) = &mut self.host
             && let Some((appearance, _)) = host.drawn
+            && let appearance = (Appearance {
+                is_hovered: host.is_hovered(),
+                ..appearance
+            })
             && let Err(error) = host.draw_card(&self.renderer, appearance, card)
         {
             eprintln!("cannot draw the widget: {error}");
+        }
+    }
+
+    fn follow_pointer(&mut self) {
+        if let Some(host) = &self.host
+            && let Some((appearance, _)) = host.drawn
+            && appearance.is_hovered != host.is_hovered()
+        {
+            self.refresh_widget();
         }
     }
 
@@ -715,17 +749,14 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
         controls: None,
     };
     application.remeasure();
-    // SAFETY: The controller window belongs to this thread and there is no callback.
-    if unsafe {
-        SetTimer(
-            Some(controller.0),
-            CHART_TIMER,
-            CHART_INTERVAL_MILLISECONDS,
-            None,
-        )
-    } == 0
-    {
-        return Err(Error::from_thread());
+    for (timer, interval) in [
+        (CHART_TIMER, CHART_INTERVAL_MILLISECONDS),
+        (HOVER_TIMER, HOVER_INTERVAL_MILLISECONDS),
+    ] {
+        // SAFETY: The controller window belongs to this thread and there is no callback.
+        if unsafe { SetTimer(Some(controller.0), timer, interval, None) } == 0 {
+            return Err(Error::from_thread());
+        }
     }
     // Last, so that a slow start does not count as a hang.
     watchdog::start()?;
@@ -761,6 +792,9 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
             }
             WM_TIMER if message.hwnd == controller.0 && message.wParam.0 == CHART_TIMER => {
                 application.refresh_widget();
+            }
+            WM_TIMER if message.hwnd == controller.0 && message.wParam.0 == HOVER_TIMER => {
+                application.follow_pointer();
             }
             WM_TIMER if message.hwnd == controller.0 => {
                 // SAFETY: The timer was set on this window by this thread.
