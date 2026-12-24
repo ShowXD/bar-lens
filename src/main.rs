@@ -10,6 +10,9 @@ mod platform;
 mod player;
 mod preview;
 mod render;
+// The chart is going to use it. The attribute then has to go, or the build fails.
+#[cfg_attr(not(test), expect(dead_code))]
+mod sessions;
 mod taskbar;
 mod tray;
 mod video;

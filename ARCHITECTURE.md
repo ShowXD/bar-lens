@@ -319,8 +319,12 @@ Provider 介面只輸出正規化資料，不外洩供應商的欄位名稱。�
 | --- | --- | --- |
 | 台指期日盤 | 08:45–13:45；到期契約最後交易日到 13:30 | `[文件]` [臺灣期貨交易所](https://www.taifex.com.tw/cht/2/tX)，查證日期 2026-12-23 |
 | 台指期夜盤 | 15:00–次日 05:00；到期契約最後交易日無夜盤 | 同上 |
-| 上市、上櫃現貨與指數 | 09:00–13:30 | `[未驗證]`，實作前需以交易所文件確認 |
-| 休市日 | 資料來源未定 | `[未驗證]` |
+| 上市、上櫃現貨與指數 | 09:00–13:30，13:25 起為收盤集合競價 | `[文件]` [證交所](https://www.twse.com.tw/zh/products/system/trading.html)，查證日期 2026-12-24；上櫃未另外查證 |
+| 休市日 | 證交所 OpenAPI `holidaySchedule`，不需金鑰。當時只回傳 2027 年，且包含「開始交易日」等有交易的日子 | `[實測]` [API](https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule)，2026-12-24 |
+
+- 長假前最後交易日仍有夜盤，到次日 05:00。根據新聞報導與期交所公文的搜尋摘要，2026-12-24。
+- 夜盤的參考價原則上是當日日盤的每日結算價，次一日盤沿用同一個值 `[文件]` [期交所](https://www.taifex.com.tw/cht/4/aHIntroduction)，查證日期 2026-12-24。
+- 時段模型（`src/sessions.rs`）只依時鐘與休市日計算。沒有該年度的休市日時，平日一律為「未知」。
 
 夜盤跨越午夜，所以不能以日曆日期分組。Fugle 的日內行情以夜盤開盤當天為日期，歷史行情則使用不同的日期 `[文件]`，合併時必須轉換。
 
@@ -345,7 +349,7 @@ Provider 介面只輸出正規化資料，不外洩供應商的欄位名稱。�
 
 來源：[方案及價格](https://developer.fugle.tw/docs/pricing)、[使用規範與聲明](https://developer.fugle.tw/docs/data/intro)、[完整 API 文件](https://developer.fugle.tw/llms-full.txt)。
 
-因此，**台指期功能不能使用 Fugle 免費方案。** 期貨行情中 `previousClose` 是否等於應採用的參考價 `[未驗證]`。
+因此，**台指期功能不能使用 Fugle 免費方案。** 期貨的 `intraday/ticker` 另有 `referencePrice` 欄位，可依日盤或夜盤查詢；指數沒有這個欄位，以 `previousClose` 取代 `[文件]`（查證日期 2026-12-24）。
 
 ### Shioaji
 
@@ -356,7 +360,8 @@ Provider 介面只輸出正規化資料，不外洩供應商的欄位名稱。�
 | 流量 | 每日 500 MB 起，依交易量提高；訂閱推送不計入流量 |
 | 台指期 | 必須先查出 `target_code`。漏帶時伺服器仍回 200，但只會送出 heartbeat |
 | 重連 | SSE 重連後需重新訂閱 |
-| 費用、開戶條件與資料授權 | `[未驗證]` |
+| 開戶條件 | 需要永豐金帳戶，分別簽署證券與期貨文件，並在模擬環境完成測試 `[文件]` [服務條款](https://sinotrade.github.io/zh/tutor/prepare/terms/)，查證日期 2026-12-24 |
+| 費用與資料授權 | `[未驗證]` |
 
 來源：[使用限制](https://sinotrade.github.io/tutor/limit/)、[期貨串流](https://sinotrade.github.io/tutor/market_data/streaming/futures/)。
 
