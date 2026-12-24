@@ -89,14 +89,20 @@ fn active_tabs(automation: &IUIAutomation) -> Result<Vec<Tab>> {
     Ok(tabs)
 }
 
+/// Window titles have repeated spaces collapsed as HTML requires, but media titles do not.
+fn collapse_whitespace(title: &str) -> String {
+    title.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// The video whose title is `title`, if its tab is the active one of its window.
 fn find_video(automation: &IUIAutomation, title: &str) -> Result<Option<String>> {
+    let title = collapse_whitespace(title);
     if title.is_empty() {
         return Ok(None);
     }
     Ok(active_tabs(automation)?
         .iter()
-        .filter(|tab| tab.title.contains(title))
+        .filter(|tab| collapse_whitespace(&tab.title).contains(&title))
         .find_map(|tab| youtube::video_id(&tab.address).map(Into::into)))
 }
 
@@ -154,7 +160,9 @@ impl Takeover {
         if !is_same_length(&own.state()?, &original) {
             return Ok(false);
         }
-        own.seek(original.position)?;
+        if !original.is_live() {
+            own.seek(original.position)?;
+        }
         Ok(true)
     }
 }
@@ -270,4 +278,17 @@ fn is_due(last: &mut Option<Instant>, interval: Duration) -> bool {
         *last = Some(Instant::now());
     }
     is_due
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignores_repeated_spaces_in_titles() {
+        assert_eq!(
+            collapse_whitespace(" Live  news\u{3000} 24h "),
+            "Live news 24h"
+        );
+    }
 }

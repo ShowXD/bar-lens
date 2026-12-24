@@ -49,6 +49,10 @@ pub fn video_id(address: &str) -> Option<&str> {
 
 pub fn link_at(video: &str, position: f64) -> String {
     let seconds = position.max(0.0) as u64;
+    // A live stream would start at its beginning instead of now.
+    if seconds == 0 {
+        return format!("https://www.youtube.com/watch?v={video}");
+    }
     format!("https://www.youtube.com/watch?v={video}&t={seconds}s")
 }
 
@@ -81,6 +85,12 @@ mod tests {
         ] {
             assert_eq!(link(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn leaves_out_the_start_of_a_video() {
+        assert_eq!(link_at("a", 0.4), "https://www.youtube.com/watch?v=a");
+        assert_eq!(link_at("a", 5.9), "https://www.youtube.com/watch?v=a&t=5s");
     }
 
     #[test]

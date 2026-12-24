@@ -23,9 +23,15 @@ const OWN_PROFILE: &str = "barlensvid";
 #[derive(Clone, Copy, Debug)]
 pub struct MediaState {
     pub is_playing: bool,
-    /// Both in seconds.
+    /// Both in seconds. A live stream has no end, and its position is always 0.
     pub position: f64,
     pub end: f64,
+}
+
+impl MediaState {
+    pub fn is_live(&self) -> bool {
+        self.end <= 0.0
+    }
 }
 
 pub struct MediaSession(Session);
@@ -51,10 +57,14 @@ impl MediaSession {
             let rate = playback.PlaybackRate().and_then(|rate| rate.Value());
             position += (now - updated).max(0.0) * rate.unwrap_or(1.0);
         }
+        let end = timeline.EndTime()?.duration as f64 / TICKS_PER_SECOND;
+        if end <= 0.0 {
+            position = 0.0;
+        }
         Ok(MediaState {
             is_playing,
             position,
-            end: timeline.EndTime()?.duration as f64 / TICKS_PER_SECOND,
+            end,
         })
     }
 
