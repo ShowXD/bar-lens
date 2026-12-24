@@ -30,9 +30,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DispatchMessageW, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetMessageW,
     GetWindowLongPtrW, GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, IsWindowVisible,
     MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, WM_APP, WM_CLOSE, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, BSTR, Error, PCWSTR, Result, w};
 
@@ -417,14 +418,27 @@ pub fn run(url: &str, browser: &str, is_muted: bool) -> Result<()> {
                 println!("browser closed");
                 return Ok(());
             }
-            WM_TIMER => match players.try_iter().last() {
-                Some(latest) => {
+            WM_TIMER => {
+                // The taskbar is topmost too and moves in front whenever it is used.
+                // SAFETY: The window belongs to this thread.
+                unsafe {
+                    SetWindowPos(
+                        window.0,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    )?;
+                }
+                let latest = players.try_iter().last();
+                if let Some(latest) = latest {
                     println!("player at {latest:?}");
                     player = Some(latest);
-                    true
                 }
-                None => false,
-            },
+                latest.is_some()
+            }
             TOGGLE_SIZE => {
                 is_expanded = !is_expanded;
                 let area = if is_expanded {
