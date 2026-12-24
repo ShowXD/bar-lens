@@ -21,6 +21,13 @@ impl Rect {
     pub fn height(&self) -> i32 {
         self.bottom - self.top
     }
+
+    pub fn contains(&self, other: &Rect) -> bool {
+        self.left <= other.left
+            && self.top <= other.top
+            && self.right >= other.right
+            && self.bottom >= other.bottom
+    }
 }
 
 /// Taskbar geometry in physical pixels, relative to the taskbar's top-left corner.
@@ -132,6 +139,19 @@ mod tests {
         let rect = place_widget(&taskbar(96, 1335, 1697)).unwrap();
         assert_eq!((rect.left, rect.right), (1489, 1689));
         assert_eq!(rect.height(), 48);
+    }
+
+    #[test]
+    fn a_maximized_window_does_not_contain_the_monitor() {
+        let rect = |left, top, right, bottom| Rect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let monitor = rect(0, 0, 1920, 1080);
+        assert!(rect(0, 0, 1920, 1080).contains(&monitor));
+        assert!(!rect(-8, -8, 1928, 1040).contains(&monitor));
     }
 
     #[test]
