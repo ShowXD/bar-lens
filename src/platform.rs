@@ -1,12 +1,18 @@
 use windows::Win32::Foundation::{ERROR_SUCCESS, HWND};
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW, RegSetKeyValueW,
+};
 use windows::Win32::UI::HiDpi::{
     AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_SYSTEM_AWARE,
     DPI_AWARENESS_CONTEXT_UNAWARE, DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED, GetDpiForWindow,
     GetThreadDpiAwarenessContext, GetWindowDpiAwarenessContext,
 };
-use windows::core::w;
+use windows::core::{HSTRING, PCWSTR, Result, w};
+
+const SETTINGS_KEY: PCWSTR = w!(r"Software\BarLens");
+/// In UTF-16 units. Longer settings are treated as missing.
+const MAXIMUM_SETTING_LENGTH: usize = 512;
 
 fn awareness_name(context: DPI_AWARENESS_CONTEXT) -> &'static str {
     [
@@ -65,4 +71,40 @@ pub fn is_light_taskbar() -> bool {
         )
     };
     status == ERROR_SUCCESS && value != 0
+}
+
+/// A text that BarLens stored for the current user, or `None` when there is none.
+pub fn read_setting(name: &str) -> Option<String> {
+    let mut text = [0u16; MAXIMUM_SETTING_LENGTH];
+    let mut size = size_of_val(&text) as u32;
+    // SAFETY: `size` holds the size of `text` in bytes. The API terminates the text.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            SETTINGS_KEY,
+            &HSTRING::from(name),
+            RRF_RT_REG_SZ,
+            None,
+            Some(text.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    let end = text.iter().position(|unit| *unit == 0)?;
+    (status == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&text[..end]))
+}
+
+pub fn write_setting(name: &str, text: &str) -> Result<()> {
+    let terminated: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    // SAFETY: The pointer and the size in bytes describe `terminated`, which outlives the call.
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            SETTINGS_KEY,
+            &HSTRING::from(name),
+            REG_SZ.0,
+            Some(terminated.as_ptr().cast()),
+            size_of_val(terminated.as_slice()) as u32,
+        )
+    }
+    .ok()
 }

@@ -5,6 +5,7 @@ mod host;
 mod layout;
 mod media;
 mod overlay;
+mod placement;
 mod platform;
 mod player;
 mod render;

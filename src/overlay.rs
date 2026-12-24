@@ -197,7 +197,7 @@ impl WidgetHost for OverlayHost {
             bottom: bounds.top + area.bottom,
         };
         if self.is_expanded {
-            area = expanded_area(area, taskbar.geometry.dpi);
+            area = expanded_area(area, bounds.left, taskbar.geometry.dpi);
         }
         self.dpi = taskbar.geometry.dpi;
         // The taskbar is topmost too and moves in front whenever it is used, so every call moves
@@ -300,13 +300,16 @@ fn cut_to_shape(area: Rect, shape: RECT) -> RECT {
     }
 }
 
-/// The enlarged picture and its buttons above `collapsed`, aligned to its right edge.
-fn expanded_area(collapsed: Rect, dpi: u32) -> Rect {
+/// The enlarged picture and its buttons above `collapsed`, aligned to its right edge as long as
+/// that does not reach the next screen, which ends at `screen_left`.
+fn expanded_area(collapsed: Rect, screen_left: i32, dpi: u32) -> Rect {
+    let width = to_pixels(EXPANDED_WIDTH_DIP, dpi);
+    let left = (collapsed.right - width).max(screen_left);
     let bottom = collapsed.top - to_pixels(EXPANDED_GAP_DIP, dpi);
     Rect {
-        left: collapsed.right - to_pixels(EXPANDED_WIDTH_DIP, dpi),
+        left,
         top: bottom - to_pixels(EXPANDED_HEIGHT_DIP + control_bar::HEIGHT_DIP, dpi),
-        right: collapsed.right,
+        right: left + width,
         bottom,
     }
 }
@@ -331,6 +334,22 @@ mod tests {
         };
         let cut = cut_to_shape(area, SHAPE);
         (cut.left, cut.top, cut.right, cut.bottom)
+    }
+
+    #[test]
+    fn expands_on_the_same_screen() {
+        let expand = |left| {
+            let collapsed = Rect {
+                left,
+                top: 1032,
+                right: left + 85,
+                bottom: 1080,
+            };
+            let area = expanded_area(collapsed, -1920, 96);
+            (area.left, area.right)
+        };
+        assert_eq!(expand(-1912), (-1920, -1440));
+        assert_eq!(expand(-180), (-575, -95));
     }
 
     #[test]

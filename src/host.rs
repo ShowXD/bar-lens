@@ -13,12 +13,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Error, PCWSTR, Result, w};
 
 use crate::control_bar::Control;
-use crate::layout::{FreeSpace, Rect};
+use crate::layout::{FreeSpace, Rect, Side};
 use crate::overlay::{self, CLOSE_VIDEO, OverlayHost, VIDEO_CLICKED};
+use crate::placement::{self, VideoPlace};
 use crate::platform;
 use crate::render::{Appearance, Renderer};
-use crate::taskbar::{self, Taskbar, TaskbarMonitor};
-use crate::tray::{self, MenuCommand, TrayIcon};
+use crate::taskbar::{self, Taskbar, TaskbarMonitor, Taskbars};
+use crate::tray::{self, MenuChoice, MenuCommand, TrayIcon};
 use crate::video::{Video, VideoChoice, VideoCommand, VideoControls, VideoEvent, VideoRequest};
 use crate::watchdog;
 
@@ -164,11 +165,12 @@ struct Application {
     tray: TrayIcon,
     renderer: Renderer,
     monitor: TaskbarMonitor,
-    taskbar: Option<Taskbar>,
+    taskbars: Taskbars,
     host: Option<EmbeddedHost>,
     // Declared before the video, whose drop waits for the browser.
     overlay: Option<OverlayHost>,
     video: Option<Video>,
+    video_place: VideoPlace,
     video_area: Option<Rect>,
     is_following: bool,
     /// `None` until the video plays.
@@ -178,17 +180,38 @@ struct Application {
 impl Application {
     fn update(&mut self) {
         if let Some(latest) = self.monitor.changes.try_iter().last() {
-            self.taskbar = latest;
+            self.taskbars = latest;
         }
         let mut widget_area = None;
         self.video_area = None;
-        if let Some(taskbar) = &self.taskbar {
-            let mut space = FreeSpace::beside_notification_area(&taskbar.geometry);
-            // The video comes first, so the other widget shrinks and hides before it.
-            if self.overlay.is_some() {
-                self.video_area = space.take_video();
-                println!("video at {:?}", self.video_area);
-            }
+        let mut space = self
+            .taskbars
+            .primary
+            .as_ref()
+            .map(|taskbar| FreeSpace::beside_notification_area(&taskbar.geometry));
+        // The video comes first, so the other widget shrinks and hides before it.
+        if self.overlay.is_some()
+            && let Some(taskbar) = &self.taskbars.video
+        {
+            let shared_space = space.as_mut().filter(|_| {
+                matches!(&self.taskbars.primary, Some(primary) if primary.window == taskbar.window)
+            });
+            self.video_area = match (self.video_place.side, shared_space) {
+                (Side::NotificationArea, Some(space)) => space.take_video(),
+                (Side::NotificationArea, None) => {
+                    FreeSpace::beside_notification_area(&taskbar.geometry).take_video()
+                }
+                (Side::Left, space) => {
+                    let area = taskbar.geometry.leftmost_video();
+                    if let (Some(space), Some(area)) = (space, &area) {
+                        space.leave_out(area);
+                    }
+                    area
+                }
+            };
+            println!("video at {:?}", self.video_area);
+        }
+        if let Some(space) = &mut space {
             widget_area = space.take_widget();
         }
         self.refresh_overlay();
@@ -213,9 +236,10 @@ impl Application {
     }
 
     fn arrange_widget(&mut self, area: Option<Rect>) -> Result<()> {
-        let (Some(taskbar), Some(area)) = (&self.taskbar, area) else {
+        let (Some(taskbar), Some(area)) = (&self.taskbars.primary, area) else {
             let obstacle = self
-                .taskbar
+                .taskbars
+                .primary
                 .as_ref()
                 .and_then(|taskbar| taskbar.geometry.last_obstacle());
             println!("widget hidden, last obstacle: {obstacle:?}");
@@ -243,7 +267,7 @@ impl Application {
         let Some(overlay) = &mut self.overlay else {
             return;
         };
-        let (Some(taskbar), Some(area)) = (&self.taskbar, self.video_area) else {
+        let (Some(taskbar), Some(area)) = (&self.taskbars.video, self.video_area) else {
             overlay.hide();
             return;
         };
@@ -296,6 +320,7 @@ impl Application {
                     self.overlay = None;
                     self.is_following = false;
                     self.controls = None;
+                    self.remeasure();
                     break;
                 }
             }
@@ -324,6 +349,24 @@ impl Application {
         };
         let video = Video::play(request, previous, self.controller, VIDEO_CHANGED);
         self.video = Some(video);
+        self.remeasure();
+    }
+
+    /// Only a playing video is worth the queries for a second taskbar.
+    fn remeasure(&self) {
+        let is_playing = matches!(&self.video, Some(video) if !video.is_stopping());
+        let monitor = self.video_place.monitor.clone().filter(|_| is_playing);
+        // A stopped monitor has already reported its error and hidden the widgets.
+        let _ = self.monitor.remeasure.send(monitor);
+    }
+
+    fn place_video(&mut self, place: VideoPlace) {
+        place.save();
+        if place.monitor != self.video_place.monitor {
+            // Hides the video until the other taskbar is measured.
+            self.taskbars.video = None;
+        }
+        self.video_place = place;
     }
 
     fn is_overlay(&self, window: HWND) -> bool {
@@ -374,11 +417,35 @@ impl Application {
             .video
             .as_ref()
             .is_some_and(|video| !video.is_stopping());
-        let command = tray::show_menu(self.controller, has_video, self.is_following, self.controls)
-            .unwrap_or_else(|error| {
-                eprintln!("cannot show the menu: {error}");
+        let mut places = placement::choices(&taskbar::screens());
+        // Without the chosen screen the video is on the primary one.
+        let mut current = self.video_place.clone();
+        if !places.iter().any(|(place, _)| *place == current) {
+            current.monitor = None;
+        }
+        let texts: Vec<_> = places
+            .iter()
+            .map(|(place, text)| (text.clone(), *place == current))
+            .collect();
+        let choice = tray::show_menu(
+            self.controller,
+            has_video,
+            self.is_following,
+            self.controls,
+            &texts,
+        )
+        .unwrap_or_else(|error| {
+            eprintln!("cannot show the menu: {error}");
+            None
+        });
+        let command = match choice {
+            Some(MenuChoice::Command(command)) => Some(command),
+            Some(MenuChoice::Place(index)) => {
+                self.place_video(places.swap_remove(index).0);
                 None
-            });
+            }
+            None => None,
+        };
         match command {
             Some(MenuCommand::PlayClipboard) => self.play_video(VideoChoice::Clipboard),
             Some(MenuCommand::TakeOver) => self.play_video(VideoChoice::TakeOver),
@@ -395,7 +462,7 @@ impl Application {
             None => {}
         }
         // Catch up with the messages that were lost while the menu was open.
-        let _ = self.monitor.remeasure.send(());
+        self.remeasure();
         self.update_video();
         self.update();
         false
@@ -409,6 +476,7 @@ impl Application {
         self.overlay = None;
         self.is_following = false;
         self.controls = None;
+        self.remeasure();
         self.update();
     }
 }
@@ -508,14 +576,16 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
         tray: TrayIcon::new(controller.0, TRAY_ICON_USED),
         renderer: Renderer::new()?,
         monitor: taskbar::monitor(controller.0, TASKBAR_CHANGED),
-        taskbar: None,
+        taskbars: Taskbars::default(),
         host: None,
         video: video.map(|request| Video::play(request, None, controller.0, VIDEO_CHANGED)),
         overlay: None,
+        video_place: VideoPlace::load(),
         video_area: None,
         is_following: false,
         controls: None,
     };
+    application.remeasure();
     // Last, so that a slow start does not count as a hang.
     watchdog::start()?;
     let mut message = MSG::default();
@@ -533,8 +603,7 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
             TASKBAR_RECREATED if message.hwnd == controller.0 => {
                 println!("taskbar recreated");
                 application.tray.restore();
-                // A stopped monitor has already reported its error and hidden the widget.
-                let _ = application.monitor.remeasure.send(());
+                application.remeasure();
             }
             OPEN_MENU if message.hwnd == controller.0 => {
                 if application.open_menu() {
