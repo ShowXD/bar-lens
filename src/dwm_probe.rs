@@ -300,7 +300,7 @@ fn taskbar_area() -> Result<(HWND, Rect)> {
         .changes
         .recv_timeout(Duration::from_secs(5))
         .ok()
-        .flatten()
+        .and_then(|taskbars| taskbars.primary)
         .ok_or_else(|| Error::new(E_FAIL, "the taskbar could not be measured"))?;
     let place = FreeSpace::beside_notification_area(&taskbar.geometry)
         .take_video()

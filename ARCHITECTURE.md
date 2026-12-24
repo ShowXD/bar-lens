@@ -163,7 +163,7 @@ E1 的觀察 `[實測]`：
 | --- | --- |
 | 主工作列 | `Shell_TrayWnd`，1920×48；有 `TrayNotifyWnd`，左緣 x=1697 |
 | 主工作列空間 | 最後一個工作列按鈕右緣 x=1335，與通知區相距 362 px |
-| 副工作列 | `Shell_SecondaryTrayWnd`；UI Automation 中沒有看到 `TrayNotifyWnd` |
+| 副工作列 | `Shell_SecondaryTrayWnd`；沒有 `TrayNotifyWnd`，但有類別為 `SystemTray.OmniButton` 的時鐘（左緣 x=1833）與隱藏的 `Start` 視窗（2026-12-24） |
 | `Start` 視窗 | 存在但不可見 |
 | 開始按鈕 | 兩次讀取之間位置改變，不能只量測一次 |
 
@@ -171,6 +171,8 @@ E1 的觀察 `[實測]`：
 - UI Automation 的類別名稱（例如 `Taskbar.TaskListButtonAutomationPeer`）未公開，可能隨版本改變。
 - UI Automation 樹中，容器的類型是 `Pane`，按鈕則不是 `[實測]`。因此所有非 `Pane` 元素都視為障礙物，不認識的元素只會讓元件縮小或隱藏。
 - 每秒執行 UI Automation 查詢，會讓 Explorer 的 CPU 從約 0.4% 升到 2.1% `[實測]`。所以平時只用 Win32 檢查開始按鈕與通知區，移動時或每 5 秒才查詢。
+- 副工作列的右側界線取自類別以 `SystemTray.` 開頭的元素。這個名稱未公開；若改變，時鐘會被當成障礙物，影片會隱藏而不是蓋住它 `[推論]`。只有影片播放中且選了副螢幕時才查詢該工作列。
+- 影片位置存在 `HKEY_CURRENT_USER\Software\BarLens` 的 `VideoPlace`。螢幕以 Windows 的裝置介面名稱識別，不用會重新編號的 `DISPLAY1`。
 - 安全條件是「不重疊任何已知按鈕」。無法確認時就隱藏元件。
 
 Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，因此從 Phase 1 起遵守：

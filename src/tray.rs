@@ -13,10 +13,10 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    HICON, HMENU, LR_DEFAULTCOLOR, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    HICON, HMENU, LR_DEFAULTCOLOR, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
     SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
 };
-use windows::core::{Error, PCWSTR, Result, w};
+use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 
 use crate::video::VideoControls;
 
@@ -39,6 +39,15 @@ pub enum MenuCommand {
     SetUpBrowser,
     Quit,
 }
+
+pub enum MenuChoice {
+    Command(MenuCommand),
+    /// The index into the places given to `show_menu`.
+    Place(usize),
+}
+
+/// The first identifier of the places. Smaller ones belong to `MenuCommand`.
+const FIRST_PLACE: usize = 100;
 
 pub struct TrayIcon {
     window: HWND,
@@ -184,7 +193,8 @@ pub fn show_menu(
     has_video: bool,
     is_following: bool,
     controls: Option<VideoControls>,
-) -> Result<Option<MenuCommand>> {
+    places: &[(String, bool)],
+) -> Result<Option<MenuChoice>> {
     let following = if is_following { MF_CHECKED } else { MF_STRING };
     let closing = if has_video { MF_STRING } else { MF_GRAYED };
     let playing = if controls.is_some() {
@@ -248,6 +258,19 @@ pub fn show_menu(
             ) {
                 AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
             }
+            if command == MenuCommand::SetUpBrowser {
+                let submenu = Menu(CreatePopupMenu()?);
+                for (index, (text, is_chosen)) in places.iter().enumerate() {
+                    if index > 0 && index % 2 == 0 {
+                        AppendMenuW(submenu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
+                    }
+                    let flags = if *is_chosen { MF_CHECKED } else { MF_STRING };
+                    AppendMenuW(submenu.0, flags, FIRST_PLACE + index, &HSTRING::from(text))?;
+                }
+                AppendMenuW(menu.0, MF_POPUP, submenu.0.0 as usize, w!("影片位置(&L)"))?;
+                // The menu now owns the submenu and destroys it.
+                std::mem::forget(submenu);
+            }
             AppendMenuW(menu.0, flags, command as usize, text)?;
         }
         let mut pointer = POINT::default();
@@ -264,10 +287,13 @@ pub fn show_menu(
             None,
         )
     };
+    if let Some(place) = (choice.0 as usize).checked_sub(FIRST_PLACE) {
+        return Ok(Some(MenuChoice::Place(place)));
+    }
     let chosen = entries
         .iter()
         .find(|(command, ..)| *command as i32 == choice.0);
-    Ok(chosen.map(|(command, ..)| *command))
+    Ok(chosen.map(|(command, ..)| MenuChoice::Command(*command)))
 }
 
 struct Clipboard;

@@ -30,6 +30,13 @@ impl Rect {
     }
 }
 
+/// Where the video goes on its taskbar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    NotificationArea,
+    Left,
+}
+
 /// Taskbar geometry in physical pixels, relative to the taskbar's top-left corner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskbarGeometry {
@@ -43,11 +50,37 @@ impl TaskbarGeometry {
     /// The obstacle that limits the free space. Tooltips belong to the taskbar as well but float
     /// above it, where they cannot collide with a widget.
     pub fn last_obstacle(&self) -> Option<&Rect> {
+        self.obstacles_before_notification_area()
+            .max_by_key(|obstacle| obstacle.right)
+    }
+
+    fn obstacles_before_notification_area(&self) -> impl Iterator<Item = &Rect> {
         self.obstacles
             .iter()
             .filter(|obstacle| obstacle.bottom > 0 && obstacle.top < self.height)
             .filter(|obstacle| obstacle.left < self.notification_left - ROUNDING_PIXELS)
-            .max_by_key(|obstacle| obstacle.right)
+    }
+
+    /// The first room from the left for a video, or `None` when it does not fit anywhere. That is
+    /// not at the edge when the Start button or the Widgets button is there.
+    pub fn leftmost_video(&self) -> Option<Rect> {
+        let gap = to_pixels(GAP_DIP, self.dpi);
+        let width = video_width(self.height);
+        let mut obstacles: Vec<_> = self.obstacles_before_notification_area().collect();
+        obstacles.sort_by_key(|obstacle| obstacle.left);
+        let mut left = gap;
+        for obstacle in obstacles {
+            if left + width + gap <= obstacle.left {
+                break;
+            }
+            left = left.max(obstacle.right + gap);
+        }
+        (left + width + gap <= self.notification_left).then_some(Rect {
+            left,
+            top: 0,
+            right: left + width,
+            bottom: self.height,
+        })
     }
 }
 
@@ -75,8 +108,13 @@ impl FreeSpace {
 
     /// A 16:9 area of the taskbar's height, or `None` when it does not fit.
     pub fn take_video(&mut self) -> Option<Rect> {
-        let width = self.height * 16 / 9;
+        let width = video_width(self.height);
         self.take(width, width)
+    }
+
+    /// Keeps the following widgets to the right of `area`.
+    pub fn leave_out(&mut self, area: &Rect) {
+        self.left = self.left.max(area.right + to_pixels(GAP_DIP, self.dpi));
     }
 
     /// An area for a widget that can shrink, or `None` when it does not fit.
@@ -101,6 +139,10 @@ impl FreeSpace {
         self.right = area.left - to_pixels(GAP_DIP, self.dpi);
         Some(area)
     }
+}
+
+fn video_width(height: i32) -> i32 {
+    height * 16 / 9
 }
 
 pub fn to_pixels(dip: i32, dpi: u32) -> i32 {
@@ -207,6 +249,50 @@ mod tests {
     fn places_the_widget_left_of_the_video() {
         let areas = place_both(&taskbar(96, 1335, 1697));
         assert_eq!(areas, [Some((1604, 1689)), Some((1396, 1596))]);
+    }
+
+    fn leftmost_video(obstacles: &[(i32, i32)]) -> Option<i32> {
+        let mut taskbar = taskbar(96, 1335, 1697);
+        taskbar.obstacles = obstacles
+            .iter()
+            .map(|&(left, right)| Rect {
+                left,
+                top: 0,
+                right,
+                bottom: 48,
+            })
+            .collect();
+        taskbar.leftmost_video().map(|area| area.left)
+    }
+
+    #[test]
+    fn puts_the_video_at_the_left_edge() {
+        assert_eq!(leftmost_video(&[(1291, 1335), (586, 631)]), Some(8));
+    }
+
+    #[test]
+    fn puts_the_video_after_what_is_at_the_left_edge() {
+        assert_eq!(leftmost_video(&[(0, 150), (586, 1335)]), Some(158));
+        // Too narrow between the buttons, so it goes behind them.
+        assert_eq!(leftmost_video(&[(0, 150), (250, 1335)]), Some(1343));
+        assert_eq!(leftmost_video(&[(0, 150), (250, 1600)]), None);
+    }
+
+    #[test]
+    fn keeps_the_widget_away_from_a_video_on_the_left() {
+        let taskbar = taskbar(96, 1335, 1697);
+        let place = |video_right| {
+            let mut space = FreeSpace::beside_notification_area(&taskbar);
+            space.leave_out(&Rect {
+                left: video_right - 85,
+                top: 0,
+                right: video_right,
+                bottom: 48,
+            });
+            space.take_widget().map(|area| area.left)
+        };
+        assert_eq!(place(93), Some(1489));
+        assert_eq!(place(1500), Some(1508));
     }
 
     #[test]
