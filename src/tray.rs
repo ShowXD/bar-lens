@@ -18,6 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
+use crate::video::VideoControls;
+
 const ICON_ID: u32 = 1;
 const ICON_SIZE: i32 = 32;
 const ICON_FORMAT_VERSION: u32 = 0x0003_0000;
@@ -29,6 +31,10 @@ pub enum MenuCommand {
     TakeOver = 1,
     Follow,
     PlayClipboard,
+    TogglePlaying,
+    ToggleMute,
+    VolumeUp,
+    VolumeDown,
     CloseVideo,
     SetUpBrowser,
     Quit,
@@ -173,9 +179,25 @@ impl Drop for Menu {
 
 /// Shows the menu at the pointer and waits for the choice. Windows keeps dispatching messages to
 /// window procedures meanwhile, but messages meant for the caller's message loop get lost.
-pub fn show_menu(window: HWND, has_video: bool, is_following: bool) -> Result<Option<MenuCommand>> {
+pub fn show_menu(
+    window: HWND,
+    has_video: bool,
+    is_following: bool,
+    controls: Option<VideoControls>,
+) -> Result<Option<MenuCommand>> {
     let following = if is_following { MF_CHECKED } else { MF_STRING };
     let closing = if has_video { MF_STRING } else { MF_GRAYED };
+    let playing = if controls.is_some() {
+        MF_STRING
+    } else {
+        MF_GRAYED
+    };
+    let volume = controls.and_then(|controls| controls.volume);
+    let sound = if volume.is_some() {
+        MF_STRING
+    } else {
+        MF_GRAYED
+    };
     let entries = [
         (
             MenuCommand::TakeOver,
@@ -188,6 +210,26 @@ pub fn show_menu(window: HWND, has_video: bool, is_following: bool) -> Result<Op
             MF_STRING,
             w!("播放剪貼簿中的網址(&P)"),
         ),
+        (
+            MenuCommand::TogglePlaying,
+            playing,
+            if controls.is_some_and(|controls| !controls.is_playing) {
+                w!("繼續播放(&U)")
+            } else {
+                w!("暫停(&U)")
+            },
+        ),
+        (
+            MenuCommand::ToggleMute,
+            sound,
+            if volume == Some(0) {
+                w!("取消靜音(&M)")
+            } else {
+                w!("靜音(&M)")
+            },
+        ),
+        (MenuCommand::VolumeUp, sound, w!("音量加大(&I)")),
+        (MenuCommand::VolumeDown, sound, w!("音量減小(&D)")),
         (MenuCommand::CloseVideo, closing, w!("關閉影片(&C)")),
         (
             MenuCommand::SetUpBrowser,
@@ -200,7 +242,10 @@ pub fn show_menu(window: HWND, has_video: bool, is_following: bool) -> Result<Op
     let choice = unsafe {
         let menu = Menu(CreatePopupMenu()?);
         for (command, flags, text) in entries {
-            if command == MenuCommand::SetUpBrowser {
+            if matches!(
+                command,
+                MenuCommand::TogglePlaying | MenuCommand::SetUpBrowser
+            ) {
                 AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
             }
             AppendMenuW(menu.0, flags, command as usize, text)?;

@@ -12,13 +12,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
+use crate::control_bar::Control;
 use crate::layout::{FreeSpace, Rect};
-use crate::overlay::{self, CLOSE_VIDEO, OverlayHost, TOGGLE_SIZE};
+use crate::overlay::{self, CLOSE_VIDEO, OverlayHost, VIDEO_CLICKED};
 use crate::platform;
 use crate::render::{Appearance, Renderer};
 use crate::taskbar::{self, Taskbar, TaskbarMonitor};
 use crate::tray::{self, MenuCommand, TrayIcon};
-use crate::video::{Video, VideoChoice, VideoEvent, VideoRequest};
+use crate::video::{Video, VideoChoice, VideoCommand, VideoControls, VideoEvent, VideoRequest};
 use crate::watchdog;
 
 pub const CONTROLLER_CLASS: PCWSTR = w!("BarLensController");
@@ -33,6 +34,9 @@ const VIDEO_CHANGED: u32 = WM_APP + 3;
 const OPEN_MENU: u32 = WM_APP + 4;
 /// Sent by Explorer; `lparam` holds the mouse message.
 const TRAY_ICON_USED: u32 = WM_APP + 5;
+
+/// In percent.
+const VOLUME_STEP: i8 = 10;
 
 const RETRY_TIMER: usize = 1;
 const RETRY_DELAY_MILLISECONDS: u32 = 1000;
@@ -167,6 +171,8 @@ struct Application {
     video: Option<Video>,
     video_area: Option<Rect>,
     is_following: bool,
+    /// `None` until the video plays.
+    controls: Option<VideoControls>,
 }
 
 impl Application {
@@ -250,13 +256,21 @@ impl Application {
     /// Applies what the video thread reported.
     fn update_video(&mut self) {
         let Some(video) = &self.video else { return };
+        let had_overlay = self.overlay.is_some();
         loop {
             match video.events.try_recv() {
                 Ok(_) if video.is_stopping() => {}
                 Ok(VideoEvent::Failed(reason)) => self.tray.show_error("無法播放影片", &reason),
                 Ok(VideoEvent::Loading) => {
+                    self.controls = None;
                     if let Some(overlay) = &mut self.overlay {
                         overlay.clear_source();
+                    }
+                }
+                Ok(VideoEvent::Controls(controls)) => {
+                    self.controls = Some(controls);
+                    if let Some(overlay) = &mut self.overlay {
+                        overlay.set_controls(controls);
                     }
                 }
                 Ok(VideoEvent::FollowingEnded) => self.is_following = false,
@@ -271,6 +285,9 @@ impl Application {
                         self.close_video();
                         return;
                     }
+                    if let (Some(overlay), Some(controls)) = (&mut self.overlay, self.controls) {
+                        overlay.set_controls(controls);
+                    }
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -278,17 +295,24 @@ impl Application {
                     self.video = None;
                     self.overlay = None;
                     self.is_following = false;
+                    self.controls = None;
                     break;
                 }
             }
         }
-        self.update();
+        // The progress changes all the time, but only a new or missing video moves the widget.
+        if had_overlay == self.overlay.is_some() {
+            self.refresh_overlay();
+        } else {
+            self.update();
+        }
     }
 
     /// Replaces the current video.
     fn play_video(&mut self, choice: VideoChoice) {
         self.overlay = None;
         self.is_following = matches!(choice, VideoChoice::Follow);
+        self.controls = None;
         let mut previous = self.video.take();
         if let Some(video) = &mut previous {
             video.stop();
@@ -306,11 +330,42 @@ impl Application {
         matches!(&self.overlay, Some(overlay) if overlay.window() == window)
     }
 
-    fn toggle_video_size(&mut self) {
-        if let Some(overlay) = &mut self.overlay {
-            overlay.toggle_size();
+    fn click_video(&mut self, position: LPARAM) {
+        let control = self
+            .overlay
+            .as_mut()
+            .and_then(|overlay| overlay.click(position));
+        match control {
+            Some(Control::Playing) => self.control_video(VideoCommand::TogglePlaying),
+            Some(Control::Mute) => self.control_video(VideoCommand::ToggleMute),
+            Some(Control::Volume(volume)) => self.control_video(VideoCommand::SetVolume(volume)),
+            Some(Control::Progress(progress)) => self.control_video(VideoCommand::Seek(progress)),
+            Some(Control::Close) => self.close_video(),
+            None => self.refresh_overlay(),
         }
-        self.refresh_overlay();
+    }
+
+    fn control_video(&self, command: VideoCommand) {
+        let needs_sound = matches!(
+            command,
+            VideoCommand::ToggleMute | VideoCommand::SetVolume(_)
+        );
+        if let Some(video) = &self.video
+            && (!needs_sound || self.volume().is_some())
+        {
+            video.send(command);
+        }
+    }
+
+    fn volume(&self) -> Option<u8> {
+        self.controls.and_then(|controls| controls.volume)
+    }
+
+    fn change_volume(&self, difference: i8) {
+        if let Some(volume) = self.volume() {
+            let volume = volume.saturating_add_signed(difference).min(100);
+            self.control_video(VideoCommand::SetVolume(volume));
+        }
     }
 
     /// Returns whether the user wants to quit.
@@ -319,7 +374,7 @@ impl Application {
             .video
             .as_ref()
             .is_some_and(|video| !video.is_stopping());
-        let command = tray::show_menu(self.controller, has_video, self.is_following)
+        let command = tray::show_menu(self.controller, has_video, self.is_following, self.controls)
             .unwrap_or_else(|error| {
                 eprintln!("cannot show the menu: {error}");
                 None
@@ -330,6 +385,10 @@ impl Application {
             // A followed video has no sound, so it is of no use on its own.
             Some(MenuCommand::Follow) if self.is_following => self.close_video(),
             Some(MenuCommand::Follow) => self.play_video(VideoChoice::Follow),
+            Some(MenuCommand::TogglePlaying) => self.control_video(VideoCommand::TogglePlaying),
+            Some(MenuCommand::ToggleMute) => self.control_video(VideoCommand::ToggleMute),
+            Some(MenuCommand::VolumeUp) => self.change_volume(VOLUME_STEP),
+            Some(MenuCommand::VolumeDown) => self.change_volume(-VOLUME_STEP),
             Some(MenuCommand::CloseVideo) => self.close_video(),
             Some(MenuCommand::SetUpBrowser) => self.play_video(VideoChoice::SetUp),
             Some(MenuCommand::Quit) => return true,
@@ -349,6 +408,7 @@ impl Application {
         }
         self.overlay = None;
         self.is_following = false;
+        self.controls = None;
         self.update();
     }
 }
@@ -454,6 +514,7 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
         overlay: None,
         video_area: None,
         is_following: false,
+        controls: None,
     };
     // Last, so that a slow start does not count as a hang.
     watchdog::start()?;
@@ -481,9 +542,9 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
                 }
             }
             VIDEO_CHANGED if message.hwnd == controller.0 => application.update_video(),
-            TOGGLE_SIZE | CLOSE_VIDEO | WM_TIMER if application.is_overlay(message.hwnd) => {
+            VIDEO_CLICKED | CLOSE_VIDEO | WM_TIMER if application.is_overlay(message.hwnd) => {
                 match message.message {
-                    TOGGLE_SIZE => application.toggle_video_size(),
+                    VIDEO_CLICKED => application.click_video(message.lParam),
                     CLOSE_VIDEO => application.close_video(),
                     _ => application.refresh_overlay(),
                 }

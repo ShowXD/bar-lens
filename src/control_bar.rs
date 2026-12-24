@@ -1,0 +1,313 @@
+//! The buttons below the enlarged video.
+
+use std::cell::Cell;
+
+use windows::Win32::Foundation::{COLORREF, HWND, RECT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DT_CENTER,
+    DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FF_DONTCARE, FW_NORMAL, FillRect,
+    HDC, HGDIOBJ, InvalidateRect, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+};
+use windows::core::{Result, w};
+
+use crate::layout::{Rect, to_pixels};
+use crate::overlay::client_area;
+use crate::video::VideoControls;
+
+pub const HEIGHT_DIP: i32 = 40;
+const BUTTON_WIDTH_DIP: i32 = 44;
+const VOLUME_WIDTH_DIP: i32 = 80;
+const PROGRESS_MARGIN_DIP: i32 = 16;
+const SLIDER_HEIGHT_DIP: i32 = 4;
+const GLYPH_HEIGHT_DIP: i32 = 16;
+
+const BACKGROUND: COLORREF = COLORREF(0x0020_2020);
+const ENABLED: COLORREF = COLORREF(0x00ff_ffff);
+const DISABLED: COLORREF = COLORREF(0x0070_7070);
+const PROGRESS: COLORREF = COLORREF(0x00ff_c260);
+
+// From the font Segoe Fluent Icons, which is part of Windows 11.
+const PLAY: char = '\u{E768}';
+const PAUSE: char = '\u{E769}';
+const SOUND: char = '\u{E767}';
+const MUTED: char = '\u{E74F}';
+const CLOSE: char = '\u{E8BB}';
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    Playing,
+    Mute,
+    Volume(u8),
+    /// In thousandths of the video.
+    Progress(u16),
+    Close,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Bar {
+    controls: Option<VideoControls>,
+    dpi: u32,
+}
+
+thread_local! {
+    /// What the window procedure paints. There is only one video window.
+    static BAR: Cell<Option<Bar>> = const { Cell::new(None) };
+}
+
+/// Shows the bar with these values in `window`.
+pub fn show(window: HWND, controls: Option<VideoControls>, dpi: u32) {
+    let bar = Some(Bar { controls, dpi });
+    if BAR.replace(bar) != bar {
+        // SAFETY: The window belongs to this thread.
+        let _ = unsafe { InvalidateRect(Some(window), None, false) };
+    }
+}
+
+pub fn is_shown() -> bool {
+    BAR.get().is_some()
+}
+
+pub fn hide() {
+    BAR.set(None);
+}
+
+struct Layout {
+    playing: Rect,
+    /// Missing when BarLens plays no sound itself.
+    sound: Option<Sound>,
+    /// Missing for live streams.
+    progress: Option<Rect>,
+    close: Rect,
+}
+
+struct Sound {
+    mute: Rect,
+    volume: Rect,
+}
+
+impl Layout {
+    /// `width` and `height` are the size of the whole window, with the bar at its bottom.
+    fn new(width: i32, height: i32, controls: Option<VideoControls>, dpi: u32) -> Self {
+        let button = to_pixels(BUTTON_WIDTH_DIP, dpi);
+        let area = |left, width| Rect {
+            left,
+            top: height - to_pixels(HEIGHT_DIP, dpi),
+            right: left + width,
+            bottom: height,
+        };
+        let sound = controls
+            .is_none_or(|controls| controls.has_sound)
+            .then(|| Sound {
+                mute: area(button, button),
+                volume: area(2 * button, to_pixels(VOLUME_WIDTH_DIP, dpi)),
+            });
+        let margin = to_pixels(PROGRESS_MARGIN_DIP, dpi);
+        let left = sound.as_ref().map_or(button, |sound| sound.volume.right) + margin;
+        Self {
+            playing: area(0, button),
+            sound,
+            progress: controls
+                .and_then(|controls| controls.progress)
+                .map(|_| area(left, width - button - margin - left)),
+            close: area(width - button, button),
+        }
+    }
+
+    fn control_at(&self, x: i32, y: i32) -> Option<Control> {
+        let is_over = |area: &Rect| {
+            (area.left..area.right).contains(&x) && (area.top..area.bottom).contains(&y)
+        };
+        if is_over(&self.playing) {
+            Some(Control::Playing)
+        } else if let Some(sound) = &self.sound
+            && is_over(&sound.mute)
+        {
+            Some(Control::Mute)
+        } else if let Some(sound) = &self.sound
+            && is_over(&sound.volume)
+        {
+            Some(Control::Volume(share(&sound.volume, x, 100) as u8))
+        } else if let Some(progress) = &self.progress
+            && is_over(progress)
+        {
+            Some(Control::Progress(share(progress, x, 1000) as u16))
+        } else if is_over(&self.close) {
+            Some(Control::Close)
+        } else {
+            None
+        }
+    }
+}
+
+/// Where `x` is on the slider, from 0 to `maximum`.
+fn share(slider: &Rect, x: i32, maximum: i32) -> i32 {
+    (x - slider.left) * maximum / (slider.width() - 1).max(1)
+}
+
+pub fn control_at(
+    client: RECT,
+    controls: Option<VideoControls>,
+    dpi: u32,
+    x: i32,
+    y: i32,
+) -> Option<Control> {
+    Layout::new(client.right, client.bottom, controls, dpi).control_at(x, y)
+}
+
+/// Answers WM_PAINT. The thumbnail covers everything above the bar.
+pub fn paint(window: HWND) {
+    let mut paint = PAINTSTRUCT::default();
+    // SAFETY: Called for WM_PAINT on the window's thread; `paint` outlives the pair of calls.
+    unsafe {
+        let canvas = BeginPaint(window, &mut paint);
+        if let Some(bar) = BAR.get()
+            && let Err(error) = draw(canvas, window, bar)
+        {
+            eprintln!("cannot draw the video controls: {error}");
+        }
+        let _ = EndPaint(window, &paint);
+    }
+}
+
+fn draw(canvas: HDC, window: HWND, bar: Bar) -> Result<()> {
+    let client = client_area(window)?;
+    let layout = Layout::new(client.right, client.bottom, bar.controls, bar.dpi);
+    let volume = bar.controls.and_then(|controls| controls.volume);
+    let is_playing = bar.controls.is_some_and(|controls| controls.is_playing);
+    let color = |is_enabled| if is_enabled { ENABLED } else { DISABLED };
+
+    let whole = Rect {
+        left: 0,
+        right: client.right,
+        ..layout.playing
+    };
+    fill(canvas, whole, BACKGROUND);
+    let thickness = to_pixels(SLIDER_HEIGHT_DIP, bar.dpi);
+    let draw_slider = |area: Rect, level: i32, maximum: i32, color: COLORREF| {
+        let top = (area.top + area.bottom - thickness) / 2;
+        let track = Rect {
+            top,
+            bottom: top + thickness,
+            ..area
+        };
+        fill(canvas, track, DISABLED);
+        let filled = Rect {
+            right: track.left + track.width() * level / maximum,
+            ..track
+        };
+        fill(canvas, filled, color);
+    };
+    if let Some(sound) = &layout.sound {
+        draw_slider(sound.volume, volume.unwrap_or(0).into(), 100, ENABLED);
+    }
+    if let Some(area) = layout.progress {
+        let progress = bar.controls.and_then(|controls| controls.progress);
+        draw_slider(area, progress.unwrap_or(0).into(), 1000, PROGRESS);
+    }
+
+    // SAFETY: The font name is static. The font is deselected and deleted before returning.
+    unsafe {
+        let font = CreateFontW(
+            -to_pixels(GLYPH_HEIGHT_DIP, bar.dpi),
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            Default::default(),
+            Default::default(),
+            CLEARTYPE_QUALITY,
+            FF_DONTCARE.0.into(),
+            w!("Segoe Fluent Icons"),
+        );
+        let previous = SelectObject(canvas, font.into());
+        SetBkMode(canvas, TRANSPARENT);
+        let playing = (
+            if is_playing { PAUSE } else { PLAY },
+            layout.playing,
+            bar.controls.is_some(),
+        );
+        let mute = layout.sound.as_ref().map(|sound| {
+            (
+                if volume == Some(0) { MUTED } else { SOUND },
+                sound.mute,
+                volume.is_some(),
+            )
+        });
+        let close = (CLOSE, layout.close, true);
+        for (glyph, area, is_enabled) in [Some(playing), mute, Some(close)].into_iter().flatten() {
+            SetTextColor(canvas, color(is_enabled));
+            let mut text = [glyph as u16];
+            let mut area = to_native(area);
+            DrawTextW(
+                canvas,
+                &mut text,
+                &mut area,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+        SelectObject(canvas, previous);
+        let _ = DeleteObject(font.into());
+    }
+    Ok(())
+}
+
+fn fill(canvas: HDC, area: Rect, color: COLORREF) {
+    // SAFETY: The brush is used only here and deleted once.
+    unsafe {
+        let brush = CreateSolidBrush(color);
+        FillRect(canvas, &to_native(area), brush);
+        let _ = DeleteObject(HGDIOBJ(brush.0));
+    }
+}
+
+fn to_native(area: Rect) -> RECT {
+    RECT {
+        left: area.left,
+        top: area.top,
+        right: area.right,
+        bottom: area.bottom,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(has_sound: bool, progress: Option<u16>, x: i32, y: i32) -> Option<Control> {
+        let controls = VideoControls {
+            is_playing: true,
+            has_sound,
+            volume: None,
+            progress,
+        };
+        Layout::new(480, 310, Some(controls), 96).control_at(x, y)
+    }
+
+    #[test]
+    fn finds_the_control_under_the_pointer() {
+        assert_eq!(at(true, Some(0), 10, 290), Some(Control::Playing));
+        assert_eq!(at(true, Some(0), 50, 290), Some(Control::Mute));
+        assert_eq!(at(true, Some(0), 470, 290), Some(Control::Close));
+        assert_eq!(at(true, Some(0), 175, 290), None);
+        assert_eq!(at(true, Some(0), 10, 269), None);
+    }
+
+    #[test]
+    fn covers_the_whole_range_of_the_sliders() {
+        assert_eq!(at(true, Some(0), 88, 290), Some(Control::Volume(0)));
+        assert_eq!(at(true, Some(0), 167, 290), Some(Control::Volume(100)));
+        assert_eq!(at(true, Some(0), 184, 290), Some(Control::Progress(0)));
+        assert_eq!(at(true, Some(0), 419, 290), Some(Control::Progress(1000)));
+    }
+
+    #[test]
+    fn leaves_out_what_does_not_work() {
+        assert_eq!(at(true, None, 300, 290), None);
+        assert_eq!(at(false, Some(0), 50, 290), None);
+        assert_eq!(at(false, Some(0), 60, 290), Some(Control::Progress(0)));
+    }
+}

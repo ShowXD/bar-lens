@@ -9,38 +9,33 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    CloseHandle, E_ABORT, E_FAIL, E_INVALIDARG, HANDLE, HWND, LPARAM, POINT, WPARAM,
+    CloseHandle, E_ABORT, E_FAIL, E_INVALIDARG, HANDLE, HWND, LPARAM, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
 };
-use windows::Win32::System::Variant::VARIANT;
-use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationInvokePattern,
-    PropertyConditionFlags_MatchSubstring, TreeScope_Descendants, UIA_ClassNamePropertyId,
-    UIA_InvokePatternId,
-};
+use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow,
     IsWindowVisible, LSFW_LOCK, LSFW_UNLOCK, LockSetForegroundWindow, PostMessageW, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, BSTR, Error, PCWSTR, Result};
+use windows::core::{BOOL, Error, PCWSTR, Result};
 
 use crate::follow::{Change, Follower, Takeover, find_original};
 use crate::layout::Rect;
-use crate::media::MediaControl;
-use crate::overlay::client_area;
+use crate::media::{MediaControl, MediaSession};
+use crate::player::Player;
 use crate::taskbar::{ComApartment, notify};
 use crate::tray;
 use crate::youtube;
 
 const STEP_INTERVAL: Duration = Duration::from_millis(500);
+const COMMAND_DELAY: Duration = Duration::from_millis(200);
 const PLAYER_SEARCH_INTERVAL: Duration = Duration::from_secs(2);
 const PLAYER_SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 const BROWSER_START_TIMEOUT: Duration = Duration::from_secs(15);
@@ -76,7 +71,30 @@ pub struct VideoSource {
     pub area: Rect,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoCommand {
+    TogglePlaying,
+    ToggleMute,
+    /// From 0 to 100.
+    SetVolume(u8),
+    /// In thousandths of the video.
+    Seek(u16),
+}
+
+/// What the buttons for the video show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoControls {
+    pub is_playing: bool,
+    /// BarLens plays no sound itself while it follows the user's browser.
+    pub has_sound: bool,
+    /// From 0 to 100, where 0 also means muted. `None` without sound or while it is unknown.
+    pub volume: Option<u8>,
+    /// In thousandths of the video. `None` for live streams.
+    pub progress: Option<u16>,
+}
+
 pub enum VideoEvent {
+    Controls(VideoControls),
     Player(VideoSource),
     /// The browser closes, and another one will show the next video.
     Loading,
@@ -87,7 +105,7 @@ pub enum VideoEvent {
 
 pub struct Video {
     /// Dropping it asks the worker to stop.
-    stop: Option<Sender<()>>,
+    commands: Option<Sender<VideoCommand>>,
     /// Disconnected once the video has ended.
     pub events: Receiver<VideoEvent>,
     worker: Option<JoinHandle<()>>,
@@ -102,7 +120,7 @@ impl Video {
         controller: HWND,
         message: u32,
     ) -> Self {
-        let (stop, stop_requests) = channel();
+        let (command_sender, commands) = channel();
         let (event_sender, events) = channel();
         let controller = controller.0 as isize;
         let worker = std::thread::spawn(move || {
@@ -112,7 +130,7 @@ impl Video {
                 let _ = event_sender.send(event);
                 notify(controller, message);
             };
-            match play(&request, &stop_requests, report) {
+            match play(&request, &commands, report) {
                 Err(error) if error.code() != E_ABORT => {
                     eprintln!("video stopped: {error}");
                     report(VideoEvent::Failed(error.message()));
@@ -123,7 +141,7 @@ impl Video {
             notify(controller, message);
         });
         Self {
-            stop: Some(stop),
+            commands: Some(command_sender),
             events,
             worker: Some(worker),
         }
@@ -131,11 +149,18 @@ impl Video {
 
     /// Asks the browser to close without waiting for it.
     pub fn stop(&mut self) {
-        self.stop = None;
+        self.commands = None;
+    }
+
+    pub fn send(&self, command: VideoCommand) {
+        if let Some(commands) = &self.commands {
+            // Fails when the video has just ended, which its events report.
+            let _ = commands.send(command);
+        }
     }
 
     pub fn is_stopping(&self) -> bool {
-        self.stop.is_none()
+        self.commands.is_none()
     }
 }
 
@@ -153,10 +178,11 @@ impl Drop for Video {
 }
 
 /// Waits for `duration` and fails with `E_ABORT` when the video should stop.
-fn pause(stop_requests: &Receiver<()>, duration: Duration) -> Result<()> {
-    match stop_requests.recv_timeout(duration) {
-        Err(RecvTimeoutError::Timeout) => Ok(()),
-        _ => Err(E_ABORT.into()),
+fn pause(commands: &Receiver<VideoCommand>, duration: Duration) -> Result<()> {
+    match commands.recv_timeout(duration) {
+        // Commands make no sense before the video is there.
+        Ok(_) | Err(RecvTimeoutError::Timeout) => Ok(()),
+        Err(RecvTimeoutError::Disconnected) => Err(E_ABORT.into()),
     }
 }
 
@@ -169,7 +195,7 @@ enum Relation {
 
 fn play(
     request: &VideoRequest,
-    stop_requests: &Receiver<()>,
+    commands: &Receiver<VideoCommand>,
     report: impl Fn(VideoEvent),
 ) -> Result<()> {
     let executable = match &request.browser {
@@ -179,7 +205,7 @@ fn play(
     let profile = profile_of(&executable)?;
     if matches!(request.choice, VideoChoice::SetUp) {
         // An open window with this profile gets the request, so a used profile is fine here.
-        let _ = wait_until_unused(&profile, stop_requests)?;
+        let _ = wait_until_unused(&profile, commands)?;
         browser_command(&executable, &profile)
             .args(["--new-window", "https://www.youtube.com/"])
             .spawn()?;
@@ -214,14 +240,14 @@ fn play(
         let is_muted = request.is_muted || matches!(relation, Relation::Following(_));
         // Released once the player is found, because the browser is ready by then.
         let focus_lock = FocusLock::acquire();
-        let browser = Browser::start(&executable, &profile, &link, is_muted, stop_requests)?;
+        let browser = Browser::start(&executable, &profile, &link, is_muted, commands)?;
         let next = show(
             &browser,
             focus_lock,
             &automation,
             &media,
             &mut relation,
-            stop_requests,
+            commands,
             &report,
         )?;
         match next {
@@ -247,12 +273,14 @@ fn show(
     automation: &IUIAutomation,
     media: &MediaControl,
     relation: &mut Relation,
-    stop_requests: &Receiver<()>,
+    commands: &Receiver<VideoCommand>,
     report: impl Fn(VideoEvent),
 ) -> Result<Option<String>> {
-    let is_player = has_class(automation, "html5-video-player")?;
-    let is_live_button = has_class(automation, "ytp-live-badge")?;
+    let player = Player::new(browser.window, automation)?;
     let mut is_at_live_edge = false;
+    let mut has_sound = false;
+    let mut volume = None;
+    let mut last_controls = None;
     let start = Instant::now();
     let mut last = None;
     let mut last_search: Option<Instant> = None;
@@ -260,7 +288,7 @@ fn show(
         if last_search.is_none_or(|search| search.elapsed() >= PLAYER_SEARCH_INTERVAL) {
             last_search = Some(Instant::now());
             // Errors are expected while the page loads and when nothing matches yet.
-            if let Ok(area) = find_player(browser.window, automation, &is_player)
+            if let Ok(area) = player.area()
                 && area.width() > 0
                 && area.height() > 0
                 && last != Some(area)
@@ -277,8 +305,20 @@ fn show(
             // the user may fall behind on purpose later.
             if last.is_some() && !is_at_live_edge && is_own_video_live(media) {
                 // The button is missing until the page has loaded.
-                is_at_live_edge =
-                    go_to_live_edge(browser.window, automation, &is_live_button).unwrap_or(false);
+                is_at_live_edge = player.go_to_live_edge().unwrap_or(false);
+            }
+            volume = player.volume().ok().filter(|_| !browser.is_muted);
+            // YouTube remembers that the last video was muted. A video that starts without sound
+            // is missing from Windows' media controls, so BarLens could not control it.
+            if !has_sound && let Some(current) = volume {
+                has_sound = true;
+                if current == 0 {
+                    if let Err(error) = player.toggle_mute() {
+                        eprintln!("cannot turn the sound on: {error}");
+                    }
+                    volume = None;
+                    last_search = None;
+                }
             }
         }
         // Without a picture the user could neither see nor close the video.
@@ -309,9 +349,72 @@ fn show(
                 Err(error) => eprintln!("cannot follow the browser: {error}"),
             }
         }
-        pause(stop_requests, STEP_INTERVAL)?;
+        if last.is_some() {
+            let state = controlled_session(relation, media)
+                .and_then(|session| session.map(|session| session.state()).transpose());
+            let state = state.ok().flatten();
+            let controls = VideoControls {
+                is_playing: state.is_some_and(|state| state.is_playing),
+                has_sound: !browser.is_muted,
+                volume,
+                progress: state
+                    .filter(|state| !state.is_live())
+                    .map(|state| (state.position / state.end * 1000.0).clamp(0.0, 1000.0) as u16),
+            };
+            if last_controls != Some(controls) {
+                last_controls = Some(controls);
+                report(VideoEvent::Controls(controls));
+            }
+        }
+        match commands.recv_timeout(STEP_INTERVAL) {
+            Ok(command) => {
+                if let Err(error) = execute(command, &player, relation, media) {
+                    eprintln!("cannot control the video: {error}");
+                }
+                // The page needs a moment before it reports the new state. Not `pause`, which would
+                // lose the next command.
+                std::thread::sleep(COMMAND_DELAY);
+                last_search = None;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err(E_ABORT.into()),
+        }
     }
     Err(Error::new(E_FAIL, "影片瀏覽器已被關閉。"))
+}
+
+/// A followed video repeats what the user's browser does, so that one has to be paused.
+fn controlled_session(relation: &Relation, media: &MediaControl) -> Result<Option<MediaSession>> {
+    match relation {
+        Relation::Following(_) => media.user_session(),
+        _ => media.own_session(),
+    }
+}
+
+fn execute(
+    command: VideoCommand,
+    player: &Player,
+    relation: &Relation,
+    media: &MediaControl,
+) -> Result<()> {
+    match command {
+        VideoCommand::TogglePlaying => {
+            let session = controlled_session(relation, media)?
+                .ok_or_else(|| Error::new(E_FAIL, "nothing is playing"))?;
+            session.set_playing(!session.state()?.is_playing)
+        }
+        VideoCommand::ToggleMute => player.toggle_mute(),
+        VideoCommand::SetVolume(volume) => player.set_volume(volume),
+        VideoCommand::Seek(progress) => {
+            let session = controlled_session(relation, media)?
+                .ok_or_else(|| Error::new(E_FAIL, "nothing is playing"))?;
+            session.seek(session.state()?.end * f64::from(progress) / 1000.0)
+        }
+    }
+}
+
+fn is_own_video_live(media: &MediaControl) -> bool {
+    matches!(media.own_session(), Ok(Some(own)) if own.state().is_ok_and(|state| state.is_live()))
 }
 
 fn step(
@@ -358,70 +461,6 @@ impl Drop for FocusLock {
     }
 }
 
-/// The visible part of the player, relative to the browser's client area.
-/// Chromium exposes the CSS class list of an element as its class name.
-fn has_class(automation: &IUIAutomation, class: &str) -> Result<IUIAutomationCondition> {
-    // SAFETY: `automation` belongs to this thread.
-    unsafe {
-        automation.CreatePropertyConditionEx(
-            UIA_ClassNamePropertyId,
-            &VARIANT::from(BSTR::from(class)),
-            PropertyConditionFlags_MatchSubstring,
-        )
-    }
-}
-
-fn is_own_video_live(media: &MediaControl) -> bool {
-    matches!(media.own_session(), Ok(Some(own)) if own.state().is_ok_and(|state| state.is_live()))
-}
-
-/// Presses the player's button for it, and returns whether the video already was there.
-fn go_to_live_edge(
-    browser: HWND,
-    automation: &IUIAutomation,
-    is_live_button: &IUIAutomationCondition,
-) -> Result<bool> {
-    // SAFETY: The interfaces belong to this thread.
-    unsafe {
-        let button = automation
-            .ElementFromHandle(browser)?
-            .FindFirst(TreeScope_Descendants, is_live_button)?;
-        // YouTube disables the button at the live edge.
-        if !button.CurrentIsEnabled()?.as_bool() {
-            return Ok(true);
-        }
-        button
-            .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)?
-            .Invoke()?;
-    }
-    println!("went to the live edge");
-    Ok(false)
-}
-
-fn find_player(
-    browser: HWND,
-    automation: &IUIAutomation,
-    is_player: &IUIAutomationCondition,
-) -> Result<Rect> {
-    let mut origin = POINT::default();
-    // SAFETY: The interfaces belong to this thread and `origin` is a valid in-out pointer.
-    let player = unsafe {
-        let player = automation
-            .ElementFromHandle(browser)?
-            .FindFirst(TreeScope_Descendants, is_player)?
-            .CurrentBoundingRectangle()?;
-        ClientToScreen(browser, &mut origin).ok()?;
-        player
-    };
-    let client = client_area(browser)?;
-    Ok(Rect {
-        left: (player.left - origin.x).max(0),
-        top: (player.top - origin.y).max(0),
-        right: (player.right - origin.x).min(client.right),
-        bottom: (player.bottom - origin.y).min(client.bottom),
-    })
-}
-
 /// Terminates every process of the browser when BarLens ends, even if BarLens crashes.
 struct Job(HANDLE);
 
@@ -458,6 +497,7 @@ struct Browser {
     process: Child,
     job: Option<Job>,
     window: HWND,
+    is_muted: bool,
 }
 
 impl Browser {
@@ -466,10 +506,10 @@ impl Browser {
         profile: &Path,
         url: &str,
         is_muted: bool,
-        stop_requests: &Receiver<()>,
+        commands: &Receiver<VideoCommand>,
     ) -> Result<Self> {
         // Otherwise the browser that uses it would show the video in an ordinary window.
-        if !wait_until_unused(profile, stop_requests)? {
+        if !wait_until_unused(profile, commands)? {
             return Err(Error::new(
                 E_FAIL,
                 "影片瀏覽器的設定視窗還開著。請先關閉它，再播放影片。",
@@ -494,6 +534,7 @@ impl Browser {
             process,
             job: None,
             window: HWND::default(),
+            is_muted,
         };
         browser.job = Some(Job::containing(&browser.process)?);
         let start = Instant::now();
@@ -508,7 +549,7 @@ impl Browser {
             if start.elapsed() > BROWSER_START_TIMEOUT {
                 return Err(Error::new(E_FAIL, "瀏覽器沒有開啟視窗。"));
             }
-            pause(stop_requests, Duration::from_millis(20))?;
+            pause(commands, Duration::from_millis(20))?;
             browser.window = find_window(browser.process.id());
         }
         browser.move_out_of_sight()?;
@@ -620,14 +661,14 @@ fn browser_command(executable: &Path, profile: &Path) -> Command {
 }
 
 /// Returns whether no browser uses `profile`. A browser that is closing gets time to finish.
-fn wait_until_unused(profile: &Path, stop_requests: &Receiver<()>) -> Result<bool> {
+fn wait_until_unused(profile: &Path, commands: &Receiver<VideoCommand>) -> Result<bool> {
     let start = Instant::now();
     // Chromium keeps this file open while it runs, and Windows deletes it afterwards.
     while profile.join("lockfile").exists() {
         if start.elapsed() > BROWSER_EXIT_TIMEOUT {
             return Ok(false);
         }
-        pause(stop_requests, Duration::from_millis(50))?;
+        pause(commands, Duration::from_millis(50))?;
     }
     Ok(true)
 }
