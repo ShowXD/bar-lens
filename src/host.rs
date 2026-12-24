@@ -1,26 +1,30 @@
 use std::sync::mpsc::TryRecvError;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GA_PARENT, GWL_STYLE,
-    GetAncestor, GetMessageW, HWND_TOP, IsWindow, KillTimer, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetParent,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE,
-    WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GA_PARENT, GA_ROOT,
+    GWL_STYLE, GetAncestor, GetCursorPos, GetMessageW, GetWindowRect, HWND_TOP, IsWindow,
+    IsWindowVisible, KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetParent, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_LBUTTONUP,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
+use crate::chart::Card;
 use crate::control_bar::Control;
 use crate::layout::{FreeSpace, Rect, Side};
 use crate::overlay::{self, CLOSE_VIDEO, OverlayHost, Source, VIDEO_CLICKED};
 use crate::placement::{self, VideoPlace};
 use crate::platform;
 use crate::preview::{self, SourceStatus, WindowSource};
+use crate::quotes::{self, INSTRUMENTS, Instrument};
 use crate::render::{Appearance, Renderer};
 use crate::taskbar::{self, Taskbar, TaskbarMonitor, Taskbars};
-use crate::tray::{self, MenuChoice, MenuCommand, TrayIcon};
+use crate::tray::{self, MenuChoice, MenuCommand, Submenus, TrayIcon};
 use crate::video::{Video, VideoChoice, VideoCommand, VideoControls, VideoEvent, VideoRequest};
 use crate::watchdog;
 
@@ -36,6 +40,12 @@ const VIDEO_CHANGED: u32 = WM_APP + 3;
 const OPEN_MENU: u32 = WM_APP + 4;
 /// Sent by Explorer; `lparam` holds the mouse message.
 const TRAY_ICON_USED: u32 = WM_APP + 5;
+
+const INSTRUMENT_SETTING: &str = "Instrument";
+const HOVER_TIMER: usize = 3;
+const HOVER_INTERVAL_MILLISECONDS: u32 = 200;
+const CHART_TIMER: usize = 2;
+const CHART_INTERVAL_MILLISECONDS: u32 = 10_000;
 
 /// In percent.
 const VOLUME_STEP: i8 = 10;
@@ -75,7 +85,8 @@ pub trait WidgetHost {
 struct EmbeddedHost {
     window: Window,
     taskbar: isize,
-    appearance: Option<Appearance>,
+    /// What the window shows.
+    drawn: Option<(Appearance, Card)>,
 }
 
 impl EmbeddedHost {
@@ -118,22 +129,45 @@ impl EmbeddedHost {
             Ok(Self {
                 window,
                 taskbar,
-                appearance: None,
+                drawn: None,
             })
         }
     }
 
-    /// Draws the widget if its appearance changed.
-    fn draw(&mut self, renderer: &Renderer, area: Rect, dpi: u32) -> Result<()> {
+    /// Draws the widget if it looks different from before.
+    fn draw(&mut self, renderer: &Renderer, area: Rect, dpi: u32, card: Card) -> Result<()> {
         let appearance = Appearance {
             width: area.width(),
             height: area.height(),
             dpi,
             is_light: platform::is_light_taskbar(),
+            is_hovered: self.is_hovered(),
         };
-        if self.appearance != Some(appearance) {
-            renderer.present(self.window.0, appearance)?;
-            self.appearance = Some(appearance);
+        self.draw_card(renderer, appearance, card)
+    }
+
+    /// Whether the mouse points at the widget. The widget lets the mouse through to the taskbar, so
+    /// Windows does not tell.
+    fn is_hovered(&self) -> bool {
+        let mut pointer = POINT::default();
+        let mut area = RECT::default();
+        // SAFETY: Both are valid output pointers, and stale windows only make the calls fail.
+        unsafe {
+            GetCursorPos(&mut pointer).is_ok()
+                && IsWindowVisible(self.window.0).as_bool()
+                && GetWindowRect(self.window.0, &mut area).is_ok()
+                && (area.left..area.right).contains(&pointer.x)
+                && (area.top..area.bottom).contains(&pointer.y)
+                // Something else can cover the taskbar.
+                && GetAncestor(WindowFromPoint(pointer), GA_ROOT).0 as isize == self.taskbar
+        }
+    }
+
+    fn draw_card(&mut self, renderer: &Renderer, appearance: Appearance, card: Card) -> Result<()> {
+        let wanted = (appearance, card);
+        if self.drawn.as_ref() != Some(&wanted) {
+            renderer.present(self.window.0, wanted.0, &wanted.1)?;
+            self.drawn = Some(wanted);
         }
         Ok(())
     }
@@ -168,6 +202,7 @@ struct Application {
     monitor: TaskbarMonitor,
     taskbars: Taskbars,
     host: Option<EmbeddedHost>,
+    instrument: &'static Instrument,
     // Declared before the video, whose drop waits for the browser.
     overlay: Option<OverlayHost>,
     video: Option<Video>,
@@ -236,7 +271,52 @@ impl Application {
         }
     }
 
+    fn card(&self) -> Card {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_secs() as i64);
+        let (status, session) = self
+            .instrument
+            .market
+            .status(now, &quotes::mock_calendar(now));
+        let quotes = quotes::mock_quotes(self.instrument, session.as_ref(), now);
+        Card::new(self.instrument, status, session.as_ref(), &quotes)
+    }
+
+    /// Time passes without any other event.
+    fn refresh_widget(&mut self) {
+        let card = self.card();
+        if let Some(host) = &mut self.host
+            && let Some((appearance, _)) = host.drawn
+            && let appearance = (Appearance {
+                is_hovered: host.is_hovered(),
+                ..appearance
+            })
+            && let Err(error) = host.draw_card(&self.renderer, appearance, card)
+        {
+            eprintln!("cannot draw the widget: {error}");
+        }
+    }
+
+    fn follow_pointer(&mut self) {
+        if let Some(host) = &self.host
+            && let Some((appearance, _)) = host.drawn
+            && appearance.is_hovered != host.is_hovered()
+        {
+            self.refresh_widget();
+        }
+    }
+
+    fn show_instrument(&mut self, instrument: &'static Instrument) {
+        if let Err(error) = platform::write_setting(INSTRUMENT_SETTING, instrument.id) {
+            eprintln!("cannot save the instrument: {error}");
+        }
+        self.instrument = instrument;
+        self.refresh_widget();
+    }
+
     fn arrange_widget(&mut self, area: Option<Rect>) -> Result<()> {
+        let card = self.card();
         let (Some(taskbar), Some(area)) = (&self.taskbars.primary, area) else {
             let obstacle = self
                 .taskbars
@@ -258,7 +338,7 @@ impl Application {
             None => EmbeddedHost::mount(taskbar.window)?,
         };
         let host = self.host.insert(host);
-        host.draw(&self.renderer, area, taskbar.geometry.dpi)?;
+        host.draw(&self.renderer, area, taskbar.geometry.dpi, card)?;
         host.show(taskbar, area)?;
         println!("widget shown at {area:?}");
         Ok(())
@@ -442,10 +522,24 @@ impl Application {
         self.controls.and_then(|controls| controls.volume)
     }
 
-    fn change_volume(&self, difference: i8) {
-        if let Some(volume) = self.volume() {
-            let volume = volume.saturating_add_signed(difference).min(100);
-            self.control_video(VideoCommand::SetVolume(volume));
+    fn change_volume(&mut self, difference: i8) {
+        if let Some(controls) = &mut self.controls
+            && let Some(volume) = &mut controls.volume
+        {
+            // Kept at once, so that the next change does not have to wait for the browser.
+            *volume = volume.saturating_add_signed(difference).min(100);
+            let command = VideoCommand::SetVolume(*volume);
+            self.control_video(command);
+        }
+    }
+
+    /// Follows a choice that leaves the menu open.
+    fn adjust(&mut self, choice: MenuChoice) {
+        match choice {
+            MenuChoice::Instrument(index) => self.show_instrument(&INSTRUMENTS[index]),
+            MenuChoice::Command(MenuCommand::VolumeUp) => self.change_volume(VOLUME_STEP),
+            MenuChoice::Command(MenuCommand::VolumeDown) => self.change_volume(-VOLUME_STEP),
+            _ => {}
         }
     }
 
@@ -470,20 +564,35 @@ impl Application {
             .iter()
             .map(|(source, title)| (title.clone(), Some(source) == self.previewed()))
             .collect();
+        let submenus = Submenus {
+            places: texts,
+            windows,
+            instruments: INSTRUMENTS
+                .iter()
+                .map(|instrument| (instrument.name.into(), instrument == self.instrument))
+                .collect(),
+        };
         let choice = tray::show_menu(
             self.controller,
             has_video,
             self.is_following,
             self.controls,
-            &texts,
-            &windows,
+            &submenus,
             self.previewed().is_some(),
+            &mut |choice| self.adjust(choice),
         )
         .unwrap_or_else(|error| {
             eprintln!("cannot show the menu: {error}");
             None
         });
         let command = match choice {
+            Some(
+                choice @ (MenuChoice::Instrument(_)
+                | MenuChoice::Command(MenuCommand::VolumeUp | MenuCommand::VolumeDown)),
+            ) => {
+                self.adjust(choice);
+                None
+            }
             Some(MenuChoice::Command(command)) => Some(command),
             Some(MenuChoice::Place(index)) => {
                 self.place_video(places.swap_remove(index).0);
@@ -503,12 +612,10 @@ impl Application {
             Some(MenuCommand::Follow) => self.play_video(VideoChoice::Follow),
             Some(MenuCommand::TogglePlaying) => self.control_video(VideoCommand::TogglePlaying),
             Some(MenuCommand::ToggleMute) => self.control_video(VideoCommand::ToggleMute),
-            Some(MenuCommand::VolumeUp) => self.change_volume(VOLUME_STEP),
-            Some(MenuCommand::VolumeDown) => self.change_volume(-VOLUME_STEP),
             Some(MenuCommand::CloseVideo) => self.close_video(),
             Some(MenuCommand::SetUpBrowser) => self.play_video(VideoChoice::SetUp),
             Some(MenuCommand::Quit) => return true,
-            None => {}
+            Some(MenuCommand::VolumeUp | MenuCommand::VolumeDown) | None => {}
         }
         // Catch up with the messages that were lost while the menu was open.
         self.remeasure();
@@ -631,6 +738,9 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
         monitor: taskbar::monitor(controller.0, TASKBAR_CHANGED),
         taskbars: Taskbars::default(),
         host: None,
+        instrument: platform::read_setting(INSTRUMENT_SETTING)
+            .and_then(|id| INSTRUMENTS.iter().find(|instrument| instrument.id == id))
+            .unwrap_or(&INSTRUMENTS[0]),
         video: video.map(|request| Video::play(request, None, controller.0, VIDEO_CHANGED)),
         overlay: None,
         video_place: VideoPlace::load(),
@@ -639,6 +749,15 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
         controls: None,
     };
     application.remeasure();
+    for (timer, interval) in [
+        (CHART_TIMER, CHART_INTERVAL_MILLISECONDS),
+        (HOVER_TIMER, HOVER_INTERVAL_MILLISECONDS),
+    ] {
+        // SAFETY: The controller window belongs to this thread and there is no callback.
+        if unsafe { SetTimer(Some(controller.0), timer, interval, None) } == 0 {
+            return Err(Error::from_thread());
+        }
+    }
     // Last, so that a slow start does not count as a hang.
     watchdog::start()?;
     let mut message = MSG::default();
@@ -670,6 +789,12 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
                     CLOSE_VIDEO => application.close_video(),
                     _ => application.refresh_overlay(),
                 }
+            }
+            WM_TIMER if message.hwnd == controller.0 && message.wParam.0 == CHART_TIMER => {
+                application.refresh_widget();
+            }
+            WM_TIMER if message.hwnd == controller.0 && message.wParam.0 == HOVER_TIMER => {
+                application.follow_pointer();
             }
             WM_TIMER if message.hwnd == controller.0 => {
                 // SAFETY: The timer was set on this window by this thread.

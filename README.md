@@ -51,7 +51,7 @@ cargo build --release
 | 文件 | 內容 |
 | --- | --- |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | 模組、Host 抽象、狀態模型、Browser Companion、資料來源與相容性證據 |
-| [DESIGN.md](DESIGN.md) | 走勢圖、顯示密度、主題與狀態呈現 |
+| [DESIGN.md](DESIGN.md) | 走勢圖、主題與狀態呈現 |
 | [ROADMAP.md](ROADMAP.md) | 各階段範圍、Phase 1 計畫、驗收標準與目前進度 |
 | [CLAUDE.md](CLAUDE.md) | 開發與 AI 代理規則 |
 

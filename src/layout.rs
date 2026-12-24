@@ -1,4 +1,4 @@
-const PREFERRED_WIDTH_DIP: i32 = 200;
+const PREFERRED_WIDTH_DIP: i32 = 120;
 const MINIMUM_WIDTH_DIP: i32 = 96;
 const GAP_DIP: i32 = 8;
 /// At fractional scales UI Automation reports the first notification button one pixel left of
@@ -185,7 +185,7 @@ mod tests {
     #[test]
     fn uses_preferred_width_next_to_notification_area() {
         let rect = place_widget(&taskbar(96, 1335, 1697)).unwrap();
-        assert_eq!((rect.left, rect.right), (1489, 1689));
+        assert_eq!((rect.left, rect.right), (1569, 1689));
         assert_eq!(rect.height(), 48);
     }
 
@@ -205,13 +205,13 @@ mod tests {
     #[test]
     fn scales_with_dpi() {
         let rect = place_widget(&taskbar(144, 1000, 1697)).unwrap();
-        assert_eq!((rect.width(), rect.right), (300, 1685));
+        assert_eq!((rect.width(), rect.right), (180, 1685));
     }
 
     #[test]
     fn shrinks_without_touching_the_last_button() {
-        let rect = place_widget(&taskbar(96, 1550, 1697)).unwrap();
-        assert_eq!((rect.left, rect.right), (1558, 1689));
+        let rect = place_widget(&taskbar(96, 1575, 1697)).unwrap();
+        assert_eq!((rect.left, rect.right), (1583, 1689));
     }
 
     #[test]
@@ -225,7 +225,7 @@ mod tests {
         let mut taskbar = taskbar(144, 1090, 1587);
         taskbar.obstacles[1].left = 1586;
         let rect = place_widget(&taskbar).unwrap();
-        assert_eq!((rect.left, rect.right), (1275, 1575));
+        assert_eq!((rect.left, rect.right), (1395, 1575));
     }
 
     #[test]
@@ -248,7 +248,7 @@ mod tests {
     #[test]
     fn places_the_widget_left_of_the_video() {
         let areas = place_both(&taskbar(96, 1335, 1697));
-        assert_eq!(areas, [Some((1604, 1689)), Some((1396, 1596))]);
+        assert_eq!(areas, [Some((1604, 1689)), Some((1476, 1596))]);
     }
 
     fn leftmost_video(obstacles: &[(i32, i32)]) -> Option<i32> {
@@ -291,14 +291,14 @@ mod tests {
             });
             space.take_widget().map(|area| area.left)
         };
-        assert_eq!(place(93), Some(1489));
-        assert_eq!(place(1500), Some(1508));
+        assert_eq!(place(93), Some(1569));
+        assert_eq!(place(1570), Some(1578));
     }
 
     #[test]
     fn shrinks_and_hides_the_widget_before_the_video() {
-        let areas = place_both(&taskbar(96, 1450, 1697));
-        assert_eq!(areas, [Some((1604, 1689)), Some((1458, 1596))]);
+        let areas = place_both(&taskbar(96, 1470, 1697));
+        assert_eq!(areas, [Some((1604, 1689)), Some((1478, 1596))]);
         let areas = place_both(&taskbar(96, 1500, 1697));
         assert_eq!(areas, [Some((1604, 1689)), None]);
         assert_eq!(place_both(&taskbar(96, 1600, 1697)), [None, None]);

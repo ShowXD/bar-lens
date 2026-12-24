@@ -3,14 +3,17 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Factory,
+    D2D1_DASH_STYLE_DASH, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget,
+    ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWriteCreateFactory, IDWriteFactory,
+    DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -18,7 +21,35 @@ use windows::Win32::Graphics::Gdi::{
     CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC, HGDIOBJ, SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
-use windows::core::{Result, w};
+use windows::core::{PCWSTR, Result, w};
+
+use crate::chart::{Card, Icon, Point, Trend};
+
+const TEXT_FONT: PCWSTR = w!("Segoe UI Variable");
+const ICON_FONT: PCWSTR = w!("Segoe Fluent Icons");
+const STALE_OPACITY: f32 = 0.45;
+/// Keeps the chart readable on top of the texts.
+const TEXT_OPACITY: f32 = 0.6;
+const TEXT_LINE_HEIGHT: f32 = 15.0;
+
+/// As 0xRRGGBB.
+struct Colors {
+    up: u32,
+    down: u32,
+    neutral: u32,
+}
+
+/// Taiwan shows rising prices in red and falling ones in green.
+const DARK: Colors = Colors {
+    up: 0xff6b6b,
+    down: 0x4cc38a,
+    neutral: 0xffffff,
+};
+const LIGHT: Colors = Colors {
+    up: 0xc42b1c,
+    down: 0x0f7b0f,
+    neutral: 0x1a1a1a,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Appearance {
@@ -26,11 +57,27 @@ pub struct Appearance {
     pub height: i32,
     pub dpi: u32,
     pub is_light: bool,
+    pub is_hovered: bool,
 }
 
 pub struct Renderer {
     direct2d: ID2D1Factory,
     direct_write: IDWriteFactory,
+}
+
+/// Rows go from top to bottom.
+fn bitmap_info(width: i32, height: i32) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }
 
 /// A memory DC with a 32-bit bitmap selected into it.
@@ -42,17 +89,7 @@ struct Canvas {
 
 impl Canvas {
     fn new(width: i32, height: i32) -> Result<Self> {
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let info = bitmap_info(width, height);
         // SAFETY: `info` describes a valid 32-bit DIB; every handle is released here or in Drop.
         unsafe {
             let dc = CreateCompatibleDC(None);
@@ -94,11 +131,11 @@ impl Renderer {
         }
     }
 
-    /// Draws the fixed test pattern and presents it on the layered `window`.
-    pub fn present(&self, window: HWND, appearance: Appearance) -> Result<()> {
+    /// Draws `card` and presents it on the layered `window`.
+    pub fn present(&self, window: HWND, appearance: Appearance, card: &Card) -> Result<()> {
         let Appearance { width, height, .. } = appearance;
         let canvas = Canvas::new(width, height)?;
-        self.draw(&canvas, appearance)?;
+        self.draw(&canvas, appearance, card)?;
         let size = SIZE {
             cx: width,
             cy: height,
@@ -125,16 +162,8 @@ impl Renderer {
         }
     }
 
-    fn draw(&self, canvas: &Canvas, appearance: Appearance) -> Result<()> {
-        let (width, height) = (appearance.width as f32, appearance.height as f32);
+    fn draw(&self, canvas: &Canvas, appearance: Appearance, card: &Card) -> Result<()> {
         let scale = appearance.dpi as f32 / 96.0;
-        let shade = if appearance.is_light { 0.1 } else { 1.0 };
-        let color = |opacity| D2D1_COLOR_F {
-            r: shade,
-            g: shade,
-            b: shade,
-            a: opacity,
-        };
         let properties = D2D1_RENDER_TARGET_PROPERTIES {
             // Drawing is rare and tiny; software rendering avoids loading a GPU driver.
             r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -142,9 +171,9 @@ impl Renderer {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
             },
-            // Coordinates below are already physical pixels.
-            dpiX: 96.0,
-            dpiY: 96.0,
+            // Scales all coordinates below, which are in DIP.
+            dpiX: 96.0 * scale,
+            dpiY: 96.0 * scale,
             ..Default::default()
         };
         let bounds = RECT {
@@ -153,66 +182,396 @@ impl Renderer {
             right: appearance.width,
             bottom: appearance.height,
         };
-        let label: Vec<u16> = "TEST".encode_utf16().collect();
-        let chart_left = 48.0 * scale;
-        // Fractions of the chart area; a fixed shape that cannot be mistaken for market data.
-        let shape = [(0.0, 0.7), (0.25, 0.3), (0.5, 0.7), (0.75, 0.3), (1.0, 0.7)];
-        // shortcut: borrows the point type from D2D1_ELLIPSE because naming Vector2 needs a direct
-        // windows-numerics dependency; add it when the real chart arrives in Phase 3.
-        let point = |x, y| {
-            let mut ellipse = D2D1_ELLIPSE::default();
-            ellipse.point.x = x;
-            ellipse.point.y = y;
-            ellipse.point
-        };
-        let points =
-            shape.map(|(x, y)| point(chart_left + x * (width - chart_left - scale), y * height));
-
         // SAFETY: The render target is bound to `canvas`, which outlives this call.
         unsafe {
             let target = self.direct2d.CreateDCRenderTarget(&properties)?;
             target.BindDC(canvas.dc, &bounds)?;
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            target.BeginDraw();
+            target.Clear(Some(&D2D1_COLOR_F::default()));
+            let drawn = self.draw_card(&target, appearance, card);
+            // Has to follow BeginDraw in any case.
+            target.EndDraw(None, None)?;
+            drawn
+        }
+    }
+
+    fn draw_card(
+        &self,
+        target: &ID2D1RenderTarget,
+        appearance: Appearance,
+        card: &Card,
+    ) -> Result<()> {
+        let to_dip = |pixels: i32| pixels as f32 * 96.0 / appearance.dpi as f32;
+        let (width, height) = (to_dip(appearance.width), to_dip(appearance.height));
+        let opacity = if card.is_stale { STALE_OPACITY } else { 1.0 };
+        let brush = |color: u32, opacity: f32| {
+            let channel = |shift: u32| (color >> shift & 0xff) as f32 / 255.0;
+            let color = D2D1_COLOR_F {
+                r: channel(16),
+                g: channel(8),
+                b: channel(0),
+                a: opacity,
+            };
+            // SAFETY: `color` outlives the call.
+            unsafe { target.CreateSolidColorBrush(&color, None) }
+        };
+        let colors = if appearance.is_light { &LIGHT } else { &DARK };
+        let neutral = brush(colors.neutral, 1.0)?;
+        let color_of = |trend| match trend {
+            Trend::Up => colors.up,
+            Trend::Down => colors.down,
+            Trend::Neutral => colors.neutral,
+        };
+        let trend_brush = |trend| brush(color_of(trend), opacity);
+        let (up, down, flat) = (
+            trend_brush(Trend::Up)?,
+            trend_brush(Trend::Down)?,
+            trend_brush(Trend::Neutral)?,
+        );
+        let brush_of = |trend| match trend {
+            Trend::Up => &up,
+            Trend::Down => &down,
+            Trend::Neutral => &flat,
+        };
+
+        // The chart is drawn on top of the texts.
+        let (second, size) = match (&card.price, &card.change) {
+            (None, _) => ("—".into(), 13.0),
+            (Some(price), None) => (price.clone(), 13.0),
+            (Some(_), Some(change)) if !appearance.is_hovered => (change.clone(), 13.0),
+            // Smaller, because both have to fit into the narrowest widget.
+            (Some(price), Some(change)) => (format!("{price} {change}"), 10.0),
+        };
+        let text_opacity = if appearance.is_hovered {
+            1.0
+        } else {
+            TEXT_OPACITY
+        };
+        let middle = height / 2.0;
+        for (text, size, color, top) in [
+            (card.name, 11.0, colors.neutral, middle - TEXT_LINE_HEIGHT),
+            (&second, size, color_of(card.trend), middle),
+        ] {
+            let area = D2D_RECT_F {
+                left: 0.0,
+                top,
+                right: width,
+                bottom: top + TEXT_LINE_HEIGHT,
+            };
+            let brush = brush(color, text_opacity * opacity)?;
+            self.draw_text(
+                target,
+                text,
+                TEXT_FONT,
+                size,
+                area,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                &brush,
+            )?;
+        }
+
+        let chart = D2D_RECT_F {
+            left: 2.0,
+            top: 4.0,
+            right: width - 2.0,
+            bottom: height - 4.0,
+        };
+        let mut banner = D2D_RECT_F {
+            top: 1.0,
+            bottom: 12.0,
+            ..chart
+        };
+        if let Some(icon) = card.icon {
+            let glyph = match icon {
+                Icon::Disconnected => "\u{F384}",
+                Icon::Warning => "\u{E7BA}",
+            };
+            self.draw_text(
+                target,
+                glyph,
+                ICON_FONT,
+                10.0,
+                banner,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                &neutral,
+            )?;
+            banner.right -= 13.0;
+        }
+        if card.is_mock {
+            self.draw_text(
+                target,
+                "MOCK",
+                TEXT_FONT,
+                8.0,
+                banner,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                &neutral,
+            )?;
+        }
+        if let Some(note) = &card.note {
+            let area = D2D_RECT_F {
+                top: height - 12.0,
+                bottom: height - 1.0,
+                ..chart
+            };
+            self.draw_text(
+                target,
+                note,
+                TEXT_FONT,
+                8.0,
+                area,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                &neutral,
+            )?;
+        }
+
+        // Naming the point type would need a direct dependency on windows-numerics.
+        let place = |position: Point| {
+            let mut ellipse = D2D1_ELLIPSE::default();
+            ellipse.point.x = chart.left + position.x as f32 * (chart.right - chart.left);
+            ellipse.point.y = chart.top + position.y as f32 * (chart.bottom - chart.top);
+            ellipse.point
+        };
+        // SAFETY: All interfaces belong to this thread.
+        unsafe {
+            if card.has_reference {
+                let dashed = self.direct2d.CreateStrokeStyle(
+                    &D2D1_STROKE_STYLE_PROPERTIES {
+                        dashStyle: D2D1_DASH_STYLE_DASH,
+                        ..Default::default()
+                    },
+                    None,
+                )?;
+                let [left, right] = [0.0, 1.0].map(|x| place(Point { x, y: 0.5 }));
+                target.DrawLine(left, right, &brush(colors.neutral, 0.4)?, 1.0, &dashed);
+            }
+            for line in &card.lines {
+                target.DrawLine(
+                    place(line.from),
+                    place(line.to),
+                    brush_of(line.trend),
+                    1.3,
+                    None,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Draws one line, centered vertically.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is a plain property of the text"
+    )]
+    fn draw_text(
+        &self,
+        target: &ID2D1RenderTarget,
+        text: &str,
+        font: PCWSTR,
+        size: f32,
+        area: D2D_RECT_F,
+        alignment: DWRITE_TEXT_ALIGNMENT,
+        brush: &ID2D1SolidColorBrush,
+    ) -> Result<()> {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: The font names are static, and all interfaces belong to this thread.
+        unsafe {
             let format = self.direct_write.CreateTextFormat(
-                w!("Segoe UI Variable"),
+                font,
                 None,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                12.0 * scale,
-                w!("en-us"),
+                size,
+                w!("zh-tw"),
             )?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            format.SetTextAlignment(alignment)?;
             format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            let foreground = target.CreateSolidColorBrush(&color(1.0), None)?;
-            let baseline = target.CreateSolidColorBrush(&color(0.4), None)?;
-
-            target.BeginDraw();
-            target.Clear(Some(&D2D1_COLOR_F::default()));
             target.DrawText(
-                &label,
+                &text,
                 &format,
-                &D2D_RECT_F {
-                    left: 4.0 * scale,
-                    top: 0.0,
-                    right: chart_left,
-                    bottom: height,
-                },
-                &foreground,
+                &area,
+                brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
-            let middle = height / 2.0;
-            target.DrawLine(
-                point(chart_left, middle),
-                point(width, middle),
-                &baseline,
-                scale,
-                None,
-            );
-            for pair in points.windows(2) {
-                target.DrawLine(pair[0], pair[1], &foreground, 1.5 * scale, None);
-            }
-            target.EndDraw(None, None)
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Graphics::Gdi::{GetDC, GetDIBits, ReleaseDC};
+
+    use super::*;
+    use crate::chart::Line;
+
+    /// Blue, green, red and alpha of every pixel, from top to bottom.
+    fn pixels(canvas: &Canvas, width: i32, height: i32) -> Vec<[u8; 4]> {
+        let mut info = bitmap_info(width, height);
+        let mut pixels = vec![[0u8; 4]; (width * height) as usize];
+        // SAFETY: `pixels` has the size that `info` describes. The bitmap may stay selected,
+        // because Direct2D has finished drawing.
+        unsafe {
+            let screen = GetDC(None);
+            let lines = GetDIBits(
+                screen,
+                canvas.bitmap,
+                0,
+                height as u32,
+                Some(pixels.as_mut_ptr().cast()),
+                &mut info,
+                DIB_RGB_COLORS,
+            );
+            ReleaseDC(None, screen);
+            assert_eq!(lines, height);
+        }
+        pixels
+    }
+
+    fn cards() -> Vec<Card> {
+        let line = |from: (f64, f64), to: (f64, f64), trend| Line {
+            from: Point {
+                x: from.0,
+                y: from.1,
+            },
+            to: Point { x: to.0, y: to.1 },
+            trend,
+        };
+        let open = Card {
+            name: "加權指數",
+            price: Some("10,084.00".into()),
+            change: Some("▲ 0.84%".into()),
+            trend: Trend::Up,
+            lines: vec![
+                line((0.0, 0.5), (0.1, 0.9), Trend::Down),
+                line((0.1, 0.9), (0.2, 0.5), Trend::Down),
+                line((0.2, 0.5), (0.35, 0.1), Trend::Up),
+                line((0.35, 0.1), (0.6, 0.3), Trend::Up),
+            ],
+            has_reference: true,
+            note: None,
+            icon: None,
+            is_stale: false,
+            is_mock: true,
+        };
+        let stale = Card {
+            is_stale: true,
+            ..open.clone()
+        };
+        let disconnected = Card {
+            icon: Some(Icon::Disconnected),
+            ..open.clone()
+        };
+        let warning = Card {
+            icon: Some(Icon::Warning),
+            note: Some("時段未知".into()),
+            ..open.clone()
+        };
+        let holiday = Card {
+            price: Some("9,950.00".into()),
+            change: Some("▼ 0.50%".into()),
+            trend: Trend::Down,
+            note: Some("12/24".into()),
+            ..open.clone()
+        };
+        let before_open = Card {
+            price: None,
+            change: None,
+            trend: Trend::Neutral,
+            lines: Vec::new(),
+            ..open.clone()
+        };
+        vec![open, stale, disconnected, warning, holiday, before_open]
+    }
+
+    /// Set `BARLENS_GALLERY` to a file name to look at the result.
+    #[test]
+    fn draws_every_state() {
+        let renderer = Renderer::new().unwrap();
+        let (columns, rows) = (6, 6);
+        let (cell_width, cell_height) = (200, 76);
+        let mut gallery = vec![[0u8; 4]; (columns * cell_width * rows * cell_height) as usize];
+        let styles = [
+            (false, 120, 96, false),
+            (false, 120, 96, true),
+            (true, 120, 96, false),
+            (true, 120, 96, true),
+            (false, 96, 96, true),
+            (false, 120, 144, true),
+        ];
+        for (column, (is_light, width_dip, dpi, is_hovered)) in styles.into_iter().enumerate() {
+            for (row, card) in cards().iter().enumerate() {
+                let appearance = Appearance {
+                    width: width_dip * dpi as i32 / 96,
+                    height: 48 * dpi as i32 / 96,
+                    dpi,
+                    is_light,
+                    is_hovered,
+                };
+                let canvas = Canvas::new(appearance.width, appearance.height).unwrap();
+                renderer.draw(&canvas, appearance, card).unwrap();
+                let pixels = pixels(&canvas, appearance.width, appearance.height);
+                assert!(pixels.iter().any(|pixel| pixel[3] > 100));
+                let colors = if is_light { &LIGHT } else { &DARK };
+                let has_color = |color: u32| {
+                    let color = color.to_le_bytes();
+                    pixels
+                        .iter()
+                        .any(|pixel| pixel[..3] == color[..3] && pixel[3] == 255)
+                };
+                let is_bright = !card.lines.is_empty() && !card.is_stale;
+                assert_eq!(has_color(colors.up), is_bright, "{row} {column}");
+                let background = if is_light { 235 } else { 32 };
+                for y in 0..cell_height {
+                    for x in 0..cell_width {
+                        let pixel = if x < appearance.width && y < appearance.height {
+                            pixels[(y * appearance.width + x) as usize]
+                        } else {
+                            [0; 4]
+                        };
+                        let blend = |channel: u8| {
+                            channel.saturating_add(
+                                (background * (255 - i32::from(pixel[3])) / 255) as u8,
+                            )
+                        };
+                        let left = column as i32 * cell_width + x;
+                        let top = row as i32 * cell_height + y;
+                        gallery[(top * columns * cell_width + left) as usize] =
+                            [blend(pixel[0]), blend(pixel[1]), blend(pixel[2]), 255];
+                    }
+                }
+            }
+        }
+        if let Ok(path) = std::env::var("BARLENS_GALLERY") {
+            save(&path, &gallery, columns * cell_width, rows * cell_height);
+        }
+    }
+
+    fn save(path: &str, pixels: &[[u8; 4]], width: i32, height: i32) {
+        let size = 54 + pixels.len() * 4;
+        let mut file = b"BM".to_vec();
+        for value in [
+            size as i32,
+            0,
+            54,
+            40,
+            width,
+            -height,
+            32 << 16 | 1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ] {
+            file.extend(value.to_le_bytes());
+        }
+        file.extend(pixels.iter().flatten());
+        std::fs::write(path, file).unwrap();
     }
 }
