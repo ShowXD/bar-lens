@@ -105,7 +105,7 @@ pub fn client_area(window: HWND) -> Result<RECT> {
 /// A topmost window in front of the taskbar that shows a live thumbnail of another window.
 pub struct OverlayHost {
     // Declared before the window it is registered on, so that it is released first.
-    thumbnail: Thumbnail,
+    thumbnail: Option<Thumbnail>,
     window: Window,
     source: VideoSource,
     is_expanded: bool,
@@ -127,7 +127,7 @@ impl OverlayHost {
             return Err(Error::from_thread());
         }
         Ok(Self {
-            thumbnail,
+            thumbnail: Some(thumbnail),
             window,
             source,
             is_expanded: false,
@@ -138,8 +138,19 @@ impl OverlayHost {
         self.window.0
     }
 
-    pub fn set_source_area(&mut self, area: Rect) {
-        self.source.area = area;
+    /// Shows another part of the source, or another source in the same place.
+    pub fn set_source(&mut self, source: VideoSource) -> Result<()> {
+        if self.thumbnail.is_none() || source.window != self.source.window {
+            let window = HWND(source.window as *mut _);
+            self.thumbnail = Some(Thumbnail::register(self.window.0, window)?);
+        }
+        self.source = source;
+        Ok(())
+    }
+
+    /// Stays black until the next source is set.
+    pub fn clear_source(&mut self) {
+        self.thumbnail = None;
     }
 
     pub fn toggle_size(&mut self) {
@@ -179,9 +190,12 @@ impl WidgetHost for OverlayHost {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )?;
         }
+        let Some(thumbnail) = &self.thumbnail else {
+            return Ok(());
+        };
         let shape = client_area(self.window.0)?;
         let source = cut_to_shape(self.source.area, shape);
-        self.thumbnail.show(shape, Some(source))
+        thumbnail.show(shape, Some(source))
     }
 
     fn hide(&self) {

@@ -13,8 +13,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    HICON, HMENU, LR_DEFAULTCOLOR, MF_GRAYED, MF_SEPARATOR, MF_STRING, SetForegroundWindow,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    HICON, HMENU, LR_DEFAULTCOLOR, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
@@ -26,7 +26,9 @@ const MAXIMUM_TEXT_LENGTH: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuCommand {
-    PlayClipboard = 1,
+    TakeOver = 1,
+    Follow,
+    PlayClipboard,
     CloseVideo,
     Quit,
 }
@@ -170,31 +172,33 @@ impl Drop for Menu {
 
 /// Shows the menu at the pointer and waits for the choice. Windows keeps dispatching messages to
 /// window procedures meanwhile, but messages meant for the caller's message loop get lost.
-pub fn show_menu(window: HWND, has_video: bool) -> Result<Option<MenuCommand>> {
-    let entry = |command: MenuCommand| command as usize;
+pub fn show_menu(window: HWND, has_video: bool, is_following: bool) -> Result<Option<MenuCommand>> {
+    let following = if is_following { MF_CHECKED } else { MF_STRING };
+    let closing = if has_video { MF_STRING } else { MF_GRAYED };
+    let entries = [
+        (
+            MenuCommand::TakeOver,
+            MF_STRING,
+            w!("播放瀏覽器目前的影片(&B)"),
+        ),
+        (MenuCommand::Follow, following, w!("跟隨瀏覽器播放(&F)")),
+        (
+            MenuCommand::PlayClipboard,
+            MF_STRING,
+            w!("播放剪貼簿中的網址(&P)"),
+        ),
+        (MenuCommand::CloseVideo, closing, w!("關閉影片(&C)")),
+        (MenuCommand::Quit, MF_STRING, w!("結束 BarLens(&X)")),
+    ];
     // SAFETY: The strings are static, `menu` outlives the calls and `window` belongs to this thread.
     let choice = unsafe {
         let menu = Menu(CreatePopupMenu()?);
-        AppendMenuW(
-            menu.0,
-            MF_STRING,
-            entry(MenuCommand::PlayClipboard),
-            w!("播放剪貼簿中的網址(&P)"),
-        )?;
-        let close_state = if has_video { MF_STRING } else { MF_GRAYED };
-        AppendMenuW(
-            menu.0,
-            close_state,
-            entry(MenuCommand::CloseVideo),
-            w!("關閉影片(&C)"),
-        )?;
-        AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
-        AppendMenuW(
-            menu.0,
-            MF_STRING,
-            entry(MenuCommand::Quit),
-            w!("結束 BarLens(&X)"),
-        )?;
+        for (command, flags, text) in entries {
+            if command == MenuCommand::Quit {
+                AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
+            }
+            AppendMenuW(menu.0, flags, command as usize, text)?;
+        }
         let mut pointer = POINT::default();
         GetCursorPos(&mut pointer)?;
         // Otherwise a click elsewhere would not close the menu.
@@ -209,13 +213,10 @@ pub fn show_menu(window: HWND, has_video: bool) -> Result<Option<MenuCommand>> {
             None,
         )
     };
-    Ok([
-        MenuCommand::PlayClipboard,
-        MenuCommand::CloseVideo,
-        MenuCommand::Quit,
-    ]
-    .into_iter()
-    .find(|command| *command as i32 == choice.0))
+    let chosen = entries
+        .iter()
+        .find(|(command, ..)| *command as i32 == choice.0);
+    Ok(chosen.map(|(command, ..)| *command))
 }
 
 struct Clipboard;

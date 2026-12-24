@@ -18,7 +18,7 @@ use crate::platform;
 use crate::render::{Appearance, Renderer};
 use crate::taskbar::{self, Taskbar, TaskbarMonitor};
 use crate::tray::{self, MenuCommand, TrayIcon};
-use crate::video::{Video, VideoEvent, VideoRequest};
+use crate::video::{Video, VideoChoice, VideoEvent, VideoRequest};
 use crate::watchdog;
 
 pub const CONTROLLER_CLASS: PCWSTR = w!("BarLensController");
@@ -166,6 +166,7 @@ struct Application {
     overlay: Option<OverlayHost>,
     video: Option<Video>,
     video_area: Option<Rect>,
+    is_following: bool,
 }
 
 impl Application {
@@ -253,28 +254,52 @@ impl Application {
             match video.events.try_recv() {
                 Ok(_) if video.is_stopping() => {}
                 Ok(VideoEvent::Failed(reason)) => self.tray.show_error("無法播放影片", &reason),
-                Ok(VideoEvent::Player(source)) => match &mut self.overlay {
-                    Some(overlay) => overlay.set_source_area(source.area),
-                    None => match OverlayHost::new(source) {
-                        Ok(overlay) => self.overlay = Some(overlay),
-                        Err(error) => {
-                            eprintln!("cannot show the video: {error}");
-                            self.tray.show_error("無法播放影片", &error.message());
-                            self.close_video();
-                            return;
-                        }
-                    },
-                },
+                Ok(VideoEvent::Loading) => {
+                    if let Some(overlay) = &mut self.overlay {
+                        overlay.clear_source();
+                    }
+                }
+                Ok(VideoEvent::FollowingEnded) => self.is_following = false,
+                Ok(VideoEvent::Player(source)) => {
+                    let shown = match &mut self.overlay {
+                        Some(overlay) => overlay.set_source(source),
+                        None => OverlayHost::new(source).map(|new| self.overlay = Some(new)),
+                    };
+                    if let Err(error) = shown {
+                        eprintln!("cannot show the video: {error}");
+                        self.tray.show_error("無法播放影片", &error.message());
+                        self.close_video();
+                        return;
+                    }
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     // The worker has nothing left to do, so dropping it does not block.
                     self.video = None;
                     self.overlay = None;
+                    self.is_following = false;
                     break;
                 }
             }
         }
         self.update();
+    }
+
+    /// Replaces the current video.
+    fn play_video(&mut self, choice: VideoChoice) {
+        self.overlay = None;
+        self.is_following = matches!(choice, VideoChoice::Follow);
+        let mut previous = self.video.take();
+        if let Some(video) = &mut previous {
+            video.stop();
+        }
+        let request = VideoRequest {
+            choice,
+            browser: None,
+            is_muted: false,
+        };
+        let video = Video::play(request, previous, self.controller, VIDEO_CHANGED);
+        self.video = Some(video);
     }
 
     fn is_overlay(&self, window: HWND) -> bool {
@@ -294,25 +319,17 @@ impl Application {
             .video
             .as_ref()
             .is_some_and(|video| !video.is_stopping());
-        let command = tray::show_menu(self.controller, has_video).unwrap_or_else(|error| {
-            eprintln!("cannot show the menu: {error}");
-            None
-        });
+        let command = tray::show_menu(self.controller, has_video, self.is_following)
+            .unwrap_or_else(|error| {
+                eprintln!("cannot show the menu: {error}");
+                None
+            });
         match command {
-            Some(MenuCommand::PlayClipboard) => {
-                self.overlay = None;
-                let mut previous = self.video.take();
-                if let Some(video) = &mut previous {
-                    video.stop();
-                }
-                let request = VideoRequest {
-                    url: None,
-                    browser: None,
-                    is_muted: false,
-                };
-                let video = Video::play(request, previous, self.controller, VIDEO_CHANGED);
-                self.video = Some(video);
-            }
+            Some(MenuCommand::PlayClipboard) => self.play_video(VideoChoice::Clipboard),
+            Some(MenuCommand::TakeOver) => self.play_video(VideoChoice::TakeOver),
+            // A followed video has no sound, so it is of no use on its own.
+            Some(MenuCommand::Follow) if self.is_following => self.close_video(),
+            Some(MenuCommand::Follow) => self.play_video(VideoChoice::Follow),
             Some(MenuCommand::CloseVideo) => self.close_video(),
             Some(MenuCommand::Quit) => return true,
             None => {}
@@ -330,6 +347,7 @@ impl Application {
             video.stop();
         }
         self.overlay = None;
+        self.is_following = false;
         self.update();
     }
 }
@@ -434,6 +452,7 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
         video: video.map(|request| Video::play(request, None, controller.0, VIDEO_CHANGED)),
         overlay: None,
         video_area: None,
+        is_following: false,
     };
     // Last, so that a slow start does not count as a hang.
     watchdog::start()?;
