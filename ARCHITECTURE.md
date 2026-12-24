@@ -210,7 +210,9 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
 - **候選做法：螢幕外的瀏覽器視窗。** BarLens 以獨立的使用者資料夾開啟一個 Edge 應用程式視窗，移到螢幕外，再用 DWM Thumbnail 顯示。使用者自己的瀏覽器與分頁可以關閉。`[實測]`（E1，2026-12-24，本機合成影片）：
   - 預設參數：頁面變成 `hidden`，影片停止更新，縮圖全黑。
   - 加上 `--disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows --disable-renderer-backgrounding`：頁面維持 `visible`，影片約 30 fps，縮圖持續更新。沒有逐一確認哪個參數是必要的，這些參數也可能隨 Edge 版本改變。
-  - 這種方式播放的是一般網頁，不使用內嵌播放器 API。YouTube 實際播放、聲音、登入、資源用量，以及服務條款是否允許 `[未驗證]`。不移除廣告、不下載影片，也不繞過內容保護。
+  - 以 Brave 159.1.101.67、相同參數與全新設定檔播放一部 YouTube 公開影片（480×320、靜音、未登入）：約 40 秒內縮圖持續更新，沒有看到廣告。只測一部影片，不能推論所有影片都沒有廣告。9 個程序合計 private memory 約 709 MB，CPU 約單核心 8%；GPU 未量測。
+  - 縮圖包含標題列、Brave 提示列與 YouTube 頁首，影片下半部也在視窗範圍外。需要裁切到播放器，並調整來源視窗的大小；來源在螢幕外，尺寸不影響使用者。
+  - 這種方式播放的是一般網頁，不使用內嵌播放器 API。聲音、登入、受 DRM 保護的內容、長時間播放，以及服務條款是否允許 `[未驗證]`。廣告是否封鎖由使用者的瀏覽器決定，BarLens 不處理；也不下載影片或繞過內容保護。
 - 先用可持續更新的本機測試視窗確認 API 行為，再測試 YouTube，避免把瀏覽器的節流或內容保護誤認為 DWM 的限制。
 - Windows Graphics Capture 是備案。移除擷取邊框需要使用者同意，並在 package manifest 宣告 `graphicsCaptureWithoutBorder`。`[文件]` [IsBorderRequired](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired) 未封裝的 Portable EXE 因此可能無法移除邊框 `[推論]`。
 
