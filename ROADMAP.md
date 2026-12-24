@@ -21,8 +21,8 @@
   - Rust 1.100.1（`x86_64-pc-windows-msvc`）、MSVC 14.44.35207、Windows SDK 10.0.26100.0。
   - 最小的 Rust 程式，以及呼叫 `user32` 與 `dwmapi` 的程式，都能編譯並執行。
 - **遠端 Repository**：`ShowXD/bar-lens` 已建立且未公開，`origin` 與 `main` 的上游已設定並驗證可用。
-- **待決定**：使用者希望影片以類似 YouTube 子母畫面的方式顯示，且不需要維持分頁開啟。螢幕外瀏覽器視窗的做法已用本機影片（Edge）與一部 YouTube 影片（Brave）驗證可行，見 [ARCHITECTURE.md](ARCHITECTURE.md#live-preview)；待使用者確認後納入 #3。
-- **下一步**：確認影片的做法；安排阻塞測試與全螢幕確認，完成 #2 其餘的[驗收標準](#驗收標準)。重啟 Explorer、變更縮放與主題前需先告知使用者。
+- **已確認**：影片以類似子母畫面的方式顯示，不需要維持原本的分頁開啟。採用螢幕外的專用瀏覽器視窗，已用本機影片（Edge）與一部 YouTube 影片（Brave）驗證可行，見 [ARCHITECTURE.md](ARCHITECTURE.md#live-preview)。範圍已納入 #3。
+- **下一步**：推送 #2 並決定是否先合併；安排阻塞測試與全螢幕確認，完成 #2 其餘的[驗收標準](#驗收標準)。重啟 Explorer、變更縮放與主題前需先告知使用者。
 
 ## 階段總覽
 
