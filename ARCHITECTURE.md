@@ -205,6 +205,8 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
 
 - 使用 Overlay Host 與 DWM Thumbnail。`rcSource` 可指定來源區域，`fSourceClientAreaOnly` 可只取工作區。`[文件]` [DWM_THUMBNAIL_PROPERTIES](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ns-dwmapi-dwm_thumbnail_properties)
 - 來源最小化、被遮蔽，或受內容保護時的畫面 `[未驗證]`。不嘗試繞過內容保護。
+- 瀏覽器的子母畫面視窗不會比原分頁存活更久，關閉分頁就會一起關閉 `[文件]`（[Chrome](https://developer.chrome.com/docs/web-platform/document-picture-in-picture)、[WICG](https://wicg.github.io/document-picture-in-picture/)，2026-12-24 查證）。因此只靠縮圖時，來源分頁必須保持開啟。
+- 若要關閉分頁後繼續播放，BarLens 必須自己播放。YouTube 規定內嵌播放器至少 200×200 px、不得遮蓋、須以 HTTP Referer 表明身分 `[文件]`（[Required Minimum Functionality](https://developers.google.com/youtube/terms/required-minimum-functionality)，2026-12-24 查證），也不得在播放器未顯示時播放 `[文件]`（[Developer Policies](https://developers.google.com/youtube/terms/developer-policies)，2026-12-24 查證）。工作列高 48 px，放不下符合規定的播放器。
 - 先用可持續更新的本機測試視窗確認 API 行為，再測試 YouTube，避免把瀏覽器的節流或內容保護誤認為 DWM 的限制。
 - Windows Graphics Capture 是備案。移除擷取邊框需要使用者同意，並在 package manifest 宣告 `graphicsCaptureWithoutBorder`。`[文件]` [IsBorderRequired](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired) 未封裝的 Portable EXE 因此可能無法移除邊框 `[推論]`。
 
