@@ -30,6 +30,7 @@ pub enum MenuCommand {
     Follow,
     PlayClipboard,
     CloseVideo,
+    SetUpBrowser,
     Quit,
 }
 
@@ -188,13 +189,18 @@ pub fn show_menu(window: HWND, has_video: bool, is_following: bool) -> Result<Op
             w!("播放剪貼簿中的網址(&P)"),
         ),
         (MenuCommand::CloseVideo, closing, w!("關閉影片(&C)")),
+        (
+            MenuCommand::SetUpBrowser,
+            MF_STRING,
+            w!("設定影片瀏覽器(&S)"),
+        ),
         (MenuCommand::Quit, MF_STRING, w!("結束 BarLens(&X)")),
     ];
     // SAFETY: The strings are static, `menu` outlives the calls and `window` belongs to this thread.
     let choice = unsafe {
         let menu = Menu(CreatePopupMenu()?);
         for (command, flags, text) in entries {
-            if command == MenuCommand::Quit {
+            if command == MenuCommand::SetUpBrowser {
                 AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
             }
             AppendMenuW(menu.0, flags, command as usize, text)?;

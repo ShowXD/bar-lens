@@ -202,7 +202,10 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
   - `--video <網址>` 以 UI Automation 尋找 class name 含 `html5-video-player` 的元素，只顯示播放器，再置中裁成縮圖比例。這是 YouTube 網頁的內部名稱，不是公開契約；其他網站需要另外處理。
   - 啟動、尋找播放器與關閉瀏覽器都在同一個工作執行緒進行，因為每一步都可能等待數秒，在 UI thread 執行會被監看程序誤判為卡住。30 秒內找不到播放器就關閉瀏覽器，避免留下看不到也關不掉的影片。
   - 瀏覽器啟動時會搶走鍵盤焦點，使用者的輸入會進到看不見的視窗；以 `SW_SHOWNOACTIVATE` 啟動無效 `[實測]`（E1，2026-12-24，Brave）。因此啟動前以 `LockSetForegroundWindow` 鎖定前景視窗，找到播放器後解除。使用者自行切換視窗時，Windows 會自動解除鎖定 `[文件]`（[LockSetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-locksetforegroundwindow)）。
-  - 瀏覽器放進 `KILL_ON_JOB_CLOSE` 的 job object，BarLens 結束或當掉時會一起關閉。當掉時暫時設定檔會留在 `%TEMP%`。
+  - 瀏覽器放進 `KILL_ON_JOB_CLOSE` 的 job object，BarLens 結束或當掉時會一起關閉。
+  - 使用 BarLens 專用的固定設定檔，位於 `%LOCALAPPDATA%\BarLens\barlens-video-<瀏覽器>`，保留登入、擴充元件與阻擋清單。登入資料由瀏覽器管理，BarLens 不讀取。要清除時，在設定視窗中清除，或結束 BarLens 後刪除該資料夾。
+  - 選單的「設定影片瀏覽器」以一般視窗開啟這個設定檔。同一個設定檔只能由一個瀏覽器使用，因此設定視窗開著時不能播放影片。以 Chromium 的 `lockfile` 判斷是否使用中 `[實測]`（E1，2026-12-24，Brave），這不是公開契約。
+  - 不在使用者平常的瀏覽器中播放：同一個瀏覽器只提供一個系統媒體項目，影片視窗會取代使用者的分頁，無法跟隨 `[實測]`（E1，2026-12-24，Brave）。
   - 以系統管理員權限執行時，Chromium 會結束原本的程序（`[推論]` 自行降權重啟），因此無法使用，BarLens 會顯示訊息後結束。
   - 這種方式播放的是一般網頁，不使用內嵌播放器 API。聲音、登入、受 DRM 保護的內容、長時間播放，`[未驗證]`；服務條款見下方。廣告是否封鎖由使用者的瀏覽器決定，BarLens 不處理；也不下載影片或繞過內容保護。
 - **Overlay 會被工作列蓋住。** 工作列也是置頂視窗，使用時會移到縮圖前面；開始功能表開啟期間層級更高，一般的置頂視窗無法超過 `[實測]`（E1，2026-12-24）。BarLens 每 0.5 秒把縮圖移回最前面，所以只有層級 6 期間看不到縮圖。

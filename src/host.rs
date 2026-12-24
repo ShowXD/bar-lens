@@ -331,6 +331,7 @@ impl Application {
             Some(MenuCommand::Follow) if self.is_following => self.close_video(),
             Some(MenuCommand::Follow) => self.play_video(VideoChoice::Follow),
             Some(MenuCommand::CloseVideo) => self.close_video(),
+            Some(MenuCommand::SetUpBrowser) => self.play_video(VideoChoice::SetUp),
             Some(MenuCommand::Quit) => return true,
             None => {}
         }

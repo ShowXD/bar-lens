@@ -2,7 +2,7 @@
 //! Starting and stopping the browser takes seconds, so all of it runs on a worker thread.
 
 use std::os::windows::io::AsRawHandle;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
@@ -56,6 +56,8 @@ pub enum VideoChoice {
     TakeOver,
     /// Repeat without sound what the user's browser plays.
     Follow,
+    /// Play nothing, but open the video browser so that the user can sign in and add extensions.
+    SetUp,
 }
 
 pub struct VideoRequest {
@@ -136,8 +138,8 @@ impl Video {
     }
 }
 
-/// Waits for the browser to close, which can take seconds. Without this its temporary profile
-/// would stay behind.
+/// Waits for the browser to close, which can take seconds. Without this it could not save its
+/// profile, for example a new sign-in.
 impl Drop for Video {
     fn drop(&mut self) {
         self.stop();
@@ -169,6 +171,19 @@ fn play(
     stop_requests: &Receiver<()>,
     report: impl Fn(VideoEvent),
 ) -> Result<()> {
+    let executable = match &request.browser {
+        Some(name) => find_browser(name)?,
+        None => find_browser("brave").or_else(|_| find_browser("edge"))?,
+    };
+    let profile = profile_of(&executable)?;
+    if matches!(request.choice, VideoChoice::SetUp) {
+        // An open window with this profile gets the request, so a used profile is fine here.
+        let _ = wait_until_unused(&profile, stop_requests)?;
+        browser_command(&executable, &profile)
+            .args(["--new-window", "https://www.youtube.com/"])
+            .spawn()?;
+        return Ok(());
+    }
     let _apartment = ComApartment::enter()?;
     // SAFETY: COM is initialized; the interfaces are dropped before `_apartment`.
     let automation: IUIAutomation =
@@ -198,7 +213,7 @@ fn play(
         let is_muted = request.is_muted || matches!(relation, Relation::Following(_));
         // Released once the player is found, because the browser is ready by then.
         let focus_lock = FocusLock::acquire();
-        let browser = Browser::start(&link, request, is_muted, stop_requests)?;
+        let browser = Browser::start(&executable, &profile, &link, is_muted, stop_requests)?;
         let next = show(
             &browser,
             focus_lock,
@@ -397,36 +412,33 @@ impl Drop for Job {
     }
 }
 
-/// A browser process with its own temporary profile. Dropping it stops the browser and deletes
-/// the profile.
+/// A browser process with the profile of BarLens. Dropping it stops the browser.
 struct Browser {
     process: Child,
     job: Option<Job>,
-    profile: PathBuf,
     window: HWND,
 }
 
 impl Browser {
     fn start(
+        executable: &Path,
+        profile: &Path,
         url: &str,
-        request: &VideoRequest,
         is_muted: bool,
         stop_requests: &Receiver<()>,
     ) -> Result<Self> {
-        let profile = std::env::temp_dir().join(format!("barlens-video-{}", std::process::id()));
-        let executable = match &request.browser {
-            Some(name) => find_browser(name)?,
-            None => find_browser("brave").or_else(|_| find_browser("edge"))?,
-        };
-        let mut command = Command::new(executable);
+        // Otherwise the browser that uses it would show the video in an ordinary window.
+        if !wait_until_unused(profile, stop_requests)? {
+            return Err(Error::new(
+                E_FAIL,
+                "影片瀏覽器的設定視窗還開著。請先關閉它，再播放影片。",
+            ));
+        }
+        let mut command = browser_command(executable, profile);
         command
-            .arg(format!("--user-data-dir={}", profile.display()))
             .arg(format!("--window-size={BROWSER_WIDTH},{BROWSER_HEIGHT}"))
             .arg(format!("--window-position={OFFSCREEN_LEFT},0"))
             .args([
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-sync",
                 "--autoplay-policy=no-user-gesture-required",
                 // Without these the browser stops rendering a window nobody can see.
                 "--disable-features=CalculateNativeWinOcclusion",
@@ -440,7 +452,6 @@ impl Browser {
         let mut browser = Self {
             process,
             job: None,
-            profile,
             window: HWND::default(),
         };
         browser.job = Some(Job::containing(&browser.process)?);
@@ -505,19 +516,6 @@ impl Drop for Browser {
         }
         self.job = None;
         let _ = self.process.wait();
-        // Child processes release their files shortly after the job ends.
-        for _ in 0..20 {
-            match std::fs::remove_dir_all(&self.profile) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                _ => return,
-            }
-        }
-        eprintln!(
-            "cannot delete the temporary profile {}",
-            self.profile.display()
-        );
     }
 }
 
@@ -552,6 +550,45 @@ fn find_window(process_id: u32) -> HWND {
     // SAFETY: The callback only uses `search` during this call. Stopping early reports an error.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut search as isize)) };
     search.found
+}
+
+/// The folder that keeps the sign-in and the extensions. `crate::media` recognizes the browser of
+/// BarLens by this name. Brave and Edge cannot share a profile.
+fn profile_of(executable: &Path) -> Result<PathBuf> {
+    let folder = std::env::var_os("LOCALAPPDATA")
+        .ok_or_else(|| Error::new(E_FAIL, "找不到使用者的資料夾。"))?;
+    let browser = executable.file_stem().unwrap_or_default();
+    Ok(PathBuf::from(folder)
+        .join("BarLens")
+        .join(format!("barlens-video-{}", browser.display())))
+}
+
+fn browser_command(executable: &Path, profile: &Path) -> Command {
+    let mut command = Command::new(executable);
+    command
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .args([
+            "--no-first-run",
+            "--no-default-browser-check",
+            // BarLens may have to end the browser, which is not a crash.
+            "--hide-crash-restore-bubble",
+            // An extension could keep the browser and its profile in use without a window.
+            "--disable-background-mode",
+        ]);
+    command
+}
+
+/// Returns whether no browser uses `profile`. A browser that is closing gets time to finish.
+fn wait_until_unused(profile: &Path, stop_requests: &Receiver<()>) -> Result<bool> {
+    let start = Instant::now();
+    // Chromium keeps this file open while it runs, and Windows deletes it afterwards.
+    while profile.join("lockfile").exists() {
+        if start.elapsed() > BROWSER_EXIT_TIMEOUT {
+            return Ok(false);
+        }
+        pause(stop_requests, Duration::from_millis(50))?;
+    }
+    Ok(true)
 }
 
 fn find_browser(name: &str) -> Result<PathBuf> {
