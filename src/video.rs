@@ -34,6 +34,7 @@ use windows::core::{BOOL, BSTR, Error, PCWSTR, Result};
 use crate::layout::Rect;
 use crate::overlay::client_area;
 use crate::taskbar::{ComApartment, notify};
+use crate::tray;
 
 const PLAYER_SEARCH_INTERVAL: Duration = Duration::from_secs(2);
 const PLAYER_SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -44,31 +45,32 @@ const OFFSCREEN_LEFT: i32 = 20_000;
 const BROWSER_WIDTH: i32 = 800;
 const BROWSER_HEIGHT: i32 = 640;
 
+/// Hosts whose pages contain the player that `find_player` looks for.
+const YOUTUBE_HOSTS: [&str; 5] = [
+    "www.youtube.com",
+    "youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtu.be",
+];
+
 pub struct VideoRequest {
-    url: String,
-    browser: PathBuf,
-    is_muted: bool,
+    /// `None` plays the link on the clipboard.
+    pub url: Option<String>,
+    /// `None` uses Brave, or Edge when Brave is not installed.
+    pub browser: Option<String>,
+    pub is_muted: bool,
 }
 
-impl VideoRequest {
-    /// Uses Brave, or Edge when Brave is not installed, unless `browser` names one of them.
-    pub fn new(url: &str, browser: Option<&str>, is_muted: bool) -> Result<Self> {
-        if !url.starts_with("https://") {
-            return Err(Error::new(
-                E_INVALIDARG,
-                "the video URL must start with https://",
-            ));
-        }
-        let browser = match browser {
-            Some(name) => find_browser(name)?,
-            None => find_browser("brave").or_else(|_| find_browser("edge"))?,
-        };
-        Ok(Self {
-            url: url.into(),
-            browser,
-            is_muted,
-        })
-    }
+/// Returns `text` without surrounding whitespace if it is a link to YouTube.
+fn video_url(text: &str) -> Option<&str> {
+    let url = text.trim();
+    let host = url
+        .strip_prefix("https://")?
+        .split(['/', '?', '#'])
+        .next()?;
+    let is_single_link = !url.contains(|c: char| c.is_whitespace() || c.is_control());
+    (YOUTUBE_HOSTS.contains(&host) && is_single_link).then_some(url)
 }
 
 /// `window` is a raw handle because `HWND` cannot cross threads. `area` is the part of its client
@@ -79,36 +81,54 @@ pub struct VideoSource {
     pub area: Rect,
 }
 
+pub enum VideoEvent {
+    Player(VideoSource),
+    /// The reason, worded for the user.
+    Failed(String),
+}
+
 pub struct Video {
     /// Dropping it asks the worker to stop.
     stop: Option<Sender<()>>,
     /// Disconnected once the video has ended.
-    pub sources: Receiver<VideoSource>,
+    pub events: Receiver<VideoEvent>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Video {
-    /// Plays the video and posts `message` to `controller` when the player moves or the video ends.
-    pub fn play(request: VideoRequest, controller: HWND, message: u32) -> Self {
+    /// Plays the video after `previous` has closed, and posts `message` to `controller` for every
+    /// event and when the video ends.
+    pub fn play(
+        request: VideoRequest,
+        previous: Option<Self>,
+        controller: HWND,
+        message: u32,
+    ) -> Self {
         let (stop, stop_requests) = channel();
-        let (source_sender, sources) = channel();
+        let (event_sender, events) = channel();
         let controller = controller.0 as isize;
         let worker = std::thread::spawn(move || {
-            let report = |source| {
+            drop(previous);
+            let report = |event| {
                 // The UI thread stops listening before it stops the worker.
-                let _ = source_sender.send(source);
+                let _ = event_sender.send(event);
                 notify(controller, message);
             };
-            match play(&request, &stop_requests, report) {
-                Err(error) if error.code() != E_ABORT => eprintln!("video stopped: {error}"),
+            match play(&request, &stop_requests, |source| {
+                report(VideoEvent::Player(source));
+            }) {
+                Err(error) if error.code() != E_ABORT => {
+                    eprintln!("video stopped: {error}");
+                    report(VideoEvent::Failed(error.message()));
+                }
                 _ => println!("video closed"),
             }
-            drop(source_sender);
+            drop(event_sender);
             notify(controller, message);
         });
         Self {
             stop: Some(stop),
-            sources,
+            events,
             worker: Some(worker),
         }
     }
@@ -149,10 +169,18 @@ fn play(
     stop_requests: &Receiver<()>,
     report: impl Fn(VideoSource),
 ) -> Result<()> {
+    let clipboard = match &request.url {
+        Some(_) => None,
+        None => tray::clipboard_text()?,
+    };
+    let text = request.url.as_deref().or(clipboard.as_deref());
+    let url = text
+        .and_then(video_url)
+        .ok_or_else(|| Error::new(E_INVALIDARG, "找不到 YouTube 影片網址。請先複製影片網址。"))?;
     let _apartment = ComApartment::enter()?;
     // Released once the player is found, because the browser is ready by then.
     let mut focus_lock = FocusLock::acquire();
-    let browser = Browser::start(request, stop_requests)?;
+    let browser = Browser::start(url, request, stop_requests)?;
     // SAFETY: COM is initialized; the interfaces are dropped before `_apartment`.
     let (automation, is_player) = unsafe {
         let automation: IUIAutomation =
@@ -184,11 +212,11 @@ fn play(
         }
         // Without a picture the user could neither see nor close the video.
         if last.is_none() && start.elapsed() > PLAYER_SEARCH_TIMEOUT {
-            return Err(Error::new(E_FAIL, "no video player found on the page"));
+            return Err(Error::new(E_FAIL, "網頁上找不到影片播放器。"));
         }
         pause(stop_requests, PLAYER_SEARCH_INTERVAL)?;
     }
-    Err(Error::new(E_FAIL, "the browser window was closed"))
+    Err(Error::new(E_FAIL, "影片瀏覽器已被關閉。"))
 }
 
 /// Keeps the browser from taking the keyboard focus when it starts. Otherwise the user would type
@@ -283,9 +311,13 @@ struct Browser {
 }
 
 impl Browser {
-    fn start(request: &VideoRequest, stop_requests: &Receiver<()>) -> Result<Self> {
+    fn start(url: &str, request: &VideoRequest, stop_requests: &Receiver<()>) -> Result<Self> {
         let profile = std::env::temp_dir().join(format!("barlens-video-{}", std::process::id()));
-        let mut command = Command::new(&request.browser);
+        let executable = match &request.browser {
+            Some(name) => find_browser(name)?,
+            None => find_browser("brave").or_else(|_| find_browser("edge"))?,
+        };
+        let mut command = Command::new(executable);
         command
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg(format!("--window-size={BROWSER_WIDTH},{BROWSER_HEIGHT}"))
@@ -303,7 +335,7 @@ impl Browser {
         if request.is_muted {
             command.arg("--mute-audio");
         }
-        let process = command.arg(format!("--app={}", request.url)).spawn()?;
+        let process = command.arg(format!("--app={url}")).spawn()?;
         let mut browser = Self {
             process,
             job: None,
@@ -317,11 +349,11 @@ impl Browser {
                 // An elevated Chromium restarts itself without elevation as another process.
                 return Err(Error::new(
                     E_FAIL,
-                    "the browser exited; run BarLens without administrator rights",
+                    "瀏覽器已自行結束。請不要以系統管理員身分執行 BarLens。",
                 ));
             }
             if start.elapsed() > BROWSER_START_TIMEOUT {
-                return Err(Error::new(E_FAIL, "the browser window did not appear"));
+                return Err(Error::new(E_FAIL, "瀏覽器沒有開啟視窗。"));
             }
             pause(stop_requests, Duration::from_millis(20))?;
             browser.window = find_window(browser.process.id());
@@ -425,12 +457,43 @@ fn find_browser(name: &str) -> Result<PathBuf> {
     let relative = match name {
         "brave" => r"BraveSoftware\Brave-Browser\Application\brave.exe",
         "edge" => r"Microsoft\Edge\Application\msedge.exe",
-        _ => return Err(Error::new(E_INVALIDARG, "--browser must be brave or edge")),
+        _ => return Err(Error::new(E_INVALIDARG, "--browser 必須是 brave 或 edge。")),
     };
     ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
         .into_iter()
         .filter_map(std::env::var_os)
         .map(|folder| PathBuf::from(folder).join(relative))
         .find(|path| path.is_file())
-        .ok_or_else(|| Error::new(E_FAIL, "the browser is not installed"))
+        .ok_or_else(|| Error::new(E_FAIL, "找不到瀏覽器。請安裝 Brave 或 Edge。"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_youtube_links() {
+        for url in [
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+            "https://youtu.be/aqz-KE-bpKQ?t=5",
+        ] {
+            assert_eq!(video_url(&format!(" {url}\r\n")), Some(url));
+        }
+    }
+
+    #[test]
+    fn rejects_everything_else_on_the_clipboard() {
+        for text in [
+            "",
+            "some text",
+            "http://www.youtube.com/watch?v=1",
+            "https://example.com/?u=https://www.youtube.com/watch",
+            "https://www.youtube.com@example.com/watch",
+            "https://www.youtube.com.example.com/watch",
+            "https://youtu.be/1 --load-extension=C:/x",
+            "https://youtu.be/1\nhttps://youtu.be/2",
+        ] {
+            assert_eq!(video_url(text), None, "{text}");
+        }
+    }
 }

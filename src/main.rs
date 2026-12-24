@@ -5,6 +5,7 @@ mod overlay;
 mod platform;
 mod render;
 mod taskbar;
+mod tray;
 mod video;
 mod watchdog;
 
@@ -39,8 +40,11 @@ fn main() -> ExitCode {
     let outcome = if has_flag("--probe-dwm") {
         dwm_probe::run()
     } else if let Some(url) = value_of("--video") {
-        VideoRequest::new(url, value_of("--browser"), has_flag("--mute"))
-            .and_then(|request| host::run(Some(request)))
+        host::run(Some(VideoRequest {
+            url: Some(url.into()),
+            browser: value_of("--browser").map(Into::into),
+            is_muted: has_flag("--mute"),
+        }))
     } else {
         host::run(None)
     };

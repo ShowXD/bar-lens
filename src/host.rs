@@ -7,8 +7,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetMessageW, HWND_TOP, IsWindow, KillTimer, MSG, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetParent,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE,
-    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
@@ -17,7 +17,8 @@ use crate::overlay::{self, CLOSE_VIDEO, OverlayHost, TOGGLE_SIZE};
 use crate::platform;
 use crate::render::{Appearance, Renderer};
 use crate::taskbar::{self, Taskbar, TaskbarMonitor};
-use crate::video::{Video, VideoRequest};
+use crate::tray::{self, MenuCommand, TrayIcon};
+use crate::video::{Video, VideoEvent, VideoRequest};
 use crate::watchdog;
 
 pub const CONTROLLER_CLASS: PCWSTR = w!("BarLensController");
@@ -29,6 +30,9 @@ const TASKBAR_CHANGED: u32 = WM_APP;
 const TASKBAR_RECREATED: u32 = WM_APP + 1;
 const SETTINGS_CHANGED: u32 = WM_APP + 2;
 const VIDEO_CHANGED: u32 = WM_APP + 3;
+const OPEN_MENU: u32 = WM_APP + 4;
+/// Sent by Explorer; `lparam` holds the mouse message.
+const TRAY_ICON_USED: u32 = WM_APP + 5;
 
 const RETRY_TIMER: usize = 1;
 const RETRY_DELAY_MILLISECONDS: u32 = 1000;
@@ -153,6 +157,7 @@ impl WidgetHost for EmbeddedHost {
 
 struct Application {
     controller: HWND,
+    tray: TrayIcon,
     renderer: Renderer,
     monitor: TaskbarMonitor,
     taskbar: Option<Taskbar>,
@@ -241,14 +246,16 @@ impl Application {
     fn update_video(&mut self) {
         let Some(video) = &self.video else { return };
         loop {
-            match video.sources.try_recv() {
+            match video.events.try_recv() {
                 Ok(_) if video.is_stopping() => {}
-                Ok(source) => match &mut self.overlay {
+                Ok(VideoEvent::Failed(reason)) => self.tray.show_error("無法播放影片", &reason),
+                Ok(VideoEvent::Player(source)) => match &mut self.overlay {
                     Some(overlay) => overlay.set_source_area(source.area),
                     None => match OverlayHost::new(source) {
                         Ok(overlay) => self.overlay = Some(overlay),
                         Err(error) => {
                             eprintln!("cannot show the video: {error}");
+                            self.tray.show_error("無法播放影片", &error.message());
                             self.close_video();
                             return;
                         }
@@ -275,6 +282,42 @@ impl Application {
             overlay.toggle_size();
         }
         self.refresh_overlay();
+    }
+
+    /// Returns whether the user wants to quit.
+    fn open_menu(&mut self) -> bool {
+        let has_video = self
+            .video
+            .as_ref()
+            .is_some_and(|video| !video.is_stopping());
+        let command = tray::show_menu(self.controller, has_video).unwrap_or_else(|error| {
+            eprintln!("cannot show the menu: {error}");
+            None
+        });
+        match command {
+            Some(MenuCommand::PlayClipboard) => {
+                self.overlay = None;
+                let mut previous = self.video.take();
+                if let Some(video) = &mut previous {
+                    video.stop();
+                }
+                let request = VideoRequest {
+                    url: None,
+                    browser: None,
+                    is_muted: false,
+                };
+                let video = Video::play(request, previous, self.controller, VIDEO_CHANGED);
+                self.video = Some(video);
+            }
+            Some(MenuCommand::CloseVideo) => self.close_video(),
+            Some(MenuCommand::Quit) => return true,
+            None => {}
+        }
+        // Catch up with the messages that were lost while the menu was open.
+        let _ = self.monitor.remeasure.send(());
+        self.update_video();
+        self.update();
+        false
     }
 
     /// Hides the video at once. The browser closes in the background.
@@ -312,6 +355,9 @@ unsafe extern "system" fn controller_procedure(
             return LRESULT(0);
         }
         WM_SETTINGCHANGE => post(window, SETTINGS_CHANGED),
+        TRAY_ICON_USED if matches!(lparam.0 as u32, WM_LBUTTONUP | WM_RBUTTONUP) => {
+            post(window, OPEN_MENU);
+        }
         _ if message == TASKBAR_CREATED.with(|created| *created) => {
             post(window, TASKBAR_RECREATED);
         }
@@ -376,22 +422,23 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
     let controller = create_controller()?;
     application = Application {
         controller: controller.0,
+        tray: TrayIcon::new(controller.0, TRAY_ICON_USED),
         renderer: Renderer::new()?,
         monitor: taskbar::monitor(controller.0, TASKBAR_CHANGED),
         taskbar: None,
         host: None,
-        video: video.map(|request| Video::play(request, controller.0, VIDEO_CHANGED)),
+        video: video.map(|request| Video::play(request, None, controller.0, VIDEO_CHANGED)),
         overlay: None,
         video_area: None,
     };
     // Last, so that a slow start does not count as a hang.
     watchdog::start()?;
     let mut message = MSG::default();
-    loop {
+    let outcome = loop {
         // SAFETY: `message` is a valid output pointer.
         match unsafe { GetMessageW(&mut message, None, 0, 0) }.0 {
-            0 => return Ok(()),
-            -1 => return Err(Error::from_thread()),
+            0 => break Ok(()),
+            -1 => break Err(Error::from_thread()),
             _ => {}
         }
         match message.message {
@@ -400,8 +447,14 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
             }
             TASKBAR_RECREATED if message.hwnd == controller.0 => {
                 println!("taskbar recreated");
+                application.tray.restore();
                 // A stopped monitor has already reported its error and hidden the widget.
                 let _ = application.monitor.remeasure.send(());
+            }
+            OPEN_MENU if message.hwnd == controller.0 => {
+                if application.open_menu() {
+                    break Ok(());
+                }
             }
             VIDEO_CHANGED if message.hwnd == controller.0 => application.update_video(),
             TOGGLE_SIZE | CLOSE_VIDEO | WM_TIMER if application.is_overlay(message.hwnd) => {
@@ -424,5 +477,7 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
                 DispatchMessageW(&message);
             },
         }
-    }
+    };
+    application.tray.remove();
+    outcome
 }
