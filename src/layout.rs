@@ -39,6 +39,18 @@ pub struct TaskbarGeometry {
     pub obstacles: Vec<Rect>,
 }
 
+impl TaskbarGeometry {
+    /// The obstacle that limits the free space. Tooltips belong to the taskbar as well but float
+    /// above it, where they cannot collide with a widget.
+    pub fn last_obstacle(&self) -> Option<&Rect> {
+        self.obstacles
+            .iter()
+            .filter(|obstacle| obstacle.bottom > 0 && obstacle.top < self.height)
+            .filter(|obstacle| obstacle.left < self.notification_left - ROUNDING_PIXELS)
+            .max_by_key(|obstacle| obstacle.right)
+    }
+}
+
 /// The free part of the taskbar left of the notification area. Widgets take their places from
 /// right to left, so the first one gets its room before the others.
 pub struct FreeSpace {
@@ -51,13 +63,7 @@ pub struct FreeSpace {
 impl FreeSpace {
     pub fn beside_notification_area(taskbar: &TaskbarGeometry) -> Self {
         // An obstacle reaching into the notification area leaves no room, so every widget hides.
-        let last_obstacle_right = taskbar
-            .obstacles
-            .iter()
-            .filter(|obstacle| obstacle.left < taskbar.notification_left - ROUNDING_PIXELS)
-            .map(|obstacle| obstacle.right)
-            .max()
-            .unwrap_or(0);
+        let last_obstacle_right = taskbar.last_obstacle().map_or(0, |obstacle| obstacle.right);
         let gap = to_pixels(GAP_DIP, taskbar.dpi);
         Self {
             left: last_obstacle_right + gap,
@@ -183,6 +189,18 @@ mod tests {
     #[test]
     fn hides_when_an_obstacle_reaches_the_notification_area() {
         assert_eq!(place_widget(&taskbar(96, 1700, 1697)), None);
+    }
+
+    #[test]
+    fn ignores_a_tooltip_above_the_taskbar() {
+        let mut taskbar = taskbar(96, 1335, 1697);
+        taskbar.obstacles.push(Rect {
+            left: 1650,
+            top: -40,
+            right: 1760,
+            bottom: -8,
+        });
+        assert!(place_widget(&taskbar).is_some());
     }
 
     #[test]
