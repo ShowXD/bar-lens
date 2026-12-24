@@ -141,6 +141,8 @@ Windows Platform（唯一含 unsafe 的層）
 - UI Automation 的物件在 worker 內建立、使用與釋放，並在釋放之後才呼叫 `CoUninitialize`。只有純數值的矩形會離開該執行緒。
 - 跨程序的父子視窗在技術上合法，但會隱含連結雙方執行緒的輸入佇列，後果不易掌控。[Raymond Chen](https://devblogs.microsoft.com/oldnewthing/?p=4683) 因此 BarLens 的 UI thread 卡住時，工作列也可能受影響 `[推論]`，實際程度由 Phase 1 的阻塞測試確認。
 
+BarLens 啟動時會以 `--watch` 帶起另一個 BarLens 程序，每 0.5 秒確認 UI thread 能回應訊息，連續兩次各 1 秒沒有回應就強制結束。原因是 UI thread 卡住時，工作列的點擊也會卡住（見[總表](#相容性結論總表)）。監看程序必須是獨立程序，不能擁有工作列的子視窗。
+
 ## 工作列整合
 
 ### 掛載順序

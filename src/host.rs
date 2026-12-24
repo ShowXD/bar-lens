@@ -14,8 +14,9 @@ use crate::layout::{self, Rect};
 use crate::platform;
 use crate::render::{Appearance, Renderer};
 use crate::taskbar::{self, Taskbar, TaskbarMonitor};
+use crate::watchdog;
 
-const CONTROLLER_CLASS: PCWSTR = w!("BarLensController");
+pub const CONTROLLER_CLASS: PCWSTR = w!("BarLensController");
 const WIDGET_CLASS: PCWSTR = w!("BarLensWidget");
 
 // Window procedures only post these. Handling them in the message loop keeps all state out of
@@ -283,6 +284,8 @@ pub fn run() -> Result<()> {
         taskbar: None,
         host: None,
     };
+    // Last, so that a slow start does not count as a hang.
+    watchdog::start()?;
     let mut message = MSG::default();
     loop {
         // SAFETY: `message` is a valid output pointer.
