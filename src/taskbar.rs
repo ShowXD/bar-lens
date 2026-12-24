@@ -123,12 +123,16 @@ fn run(
     let mut polls_since_query = 0;
     loop {
         let current_landmarks = landmarks();
+        // Without visible buttons there is nothing to measure. The last geometry stays valid,
+        // because it is relative to the taskbar.
+        let is_hidden = current_landmarks[0]
+            .is_some_and(|(window, _)| matches!(is_on_monitor(HWND(window as *mut _)), Ok(false)));
         if last_landmarks.as_ref() != Some(&current_landmarks) {
             last_landmarks = Some(current_landmarks);
             pending_queries = QUERIES_AFTER_MOVEMENT;
         }
         polls_since_query += 1;
-        if pending_queries > 0 || polls_since_query >= POLLS_BETWEEN_QUERIES {
+        if !is_hidden && (pending_queries > 0 || polls_since_query >= POLLS_BETWEEN_QUERIES) {
             pending_queries = pending_queries.saturating_sub(1);
             polls_since_query = 0;
             let current = match measure(&automation, &obstacle_condition, &cache) {
@@ -188,6 +192,27 @@ pub fn window_rect(window: HWND) -> Result<RECT> {
     Ok(rect)
 }
 
+fn monitor_rect(taskbar: HWND) -> Result<Rect> {
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `monitor` is a valid output pointer with its size filled in.
+    unsafe {
+        GetMonitorInfoW(
+            MonitorFromWindow(taskbar, MONITOR_DEFAULTTOPRIMARY),
+            &mut monitor,
+        )
+    }
+    .ok()?;
+    Ok(to_rect(monitor.rcMonitor))
+}
+
+/// An automatically hidden taskbar leaves only a few pixels on its monitor.
+fn is_on_monitor(taskbar: HWND) -> Result<bool> {
+    Ok(monitor_rect(taskbar)?.contains(&to_rect(window_rect(taskbar)?)))
+}
+
 /// Whether the user can see the taskbar: it has not slid off its monitor, and no window in front
 /// of it covers the monitor. Maximized windows leave the taskbar free or stay behind it.
 pub fn is_exposed(taskbar: HWND) -> Result<bool> {
@@ -209,26 +234,12 @@ pub fn is_exposed(taskbar: HWND) -> Result<bool> {
         (!search.is_covered).into()
     }
 
-    let mut monitor = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `monitor` is a valid output pointer with its size filled in.
-    unsafe {
-        GetMonitorInfoW(
-            MonitorFromWindow(taskbar, MONITOR_DEFAULTTOPRIMARY),
-            &mut monitor,
-        )
-    }
-    .ok()?;
-    let monitor = to_rect(monitor.rcMonitor);
-    // An automatically hidden taskbar leaves only a few pixels on the monitor.
-    if !monitor.contains(&to_rect(window_rect(taskbar)?)) {
+    if !is_on_monitor(taskbar)? {
         return Ok(false);
     }
     let mut search = Search {
         taskbar,
-        monitor,
+        monitor: monitor_rect(taskbar)?,
         is_covered: false,
     };
     // SAFETY: The callback only uses `search` during this call. Stopping early reports an error.
