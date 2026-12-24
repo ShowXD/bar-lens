@@ -149,7 +149,13 @@ impl OverlayHost {
 
 impl WidgetHost for OverlayHost {
     fn show(&mut self, taskbar: &Taskbar, area: Rect) -> Result<()> {
-        let bounds = taskbar::window_rect(HWND(taskbar.window as *mut _))?;
+        let window = HWND(taskbar.window as *mut _);
+        // Unlike a child of the taskbar, a topmost window does not disappear together with it.
+        if !taskbar::is_exposed(window)? {
+            self.hide();
+            return Ok(());
+        }
+        let bounds = taskbar::window_rect(window)?;
         let mut area = Rect {
             left: bounds.left + area.left,
             top: bounds.top + area.top,

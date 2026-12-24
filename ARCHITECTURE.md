@@ -36,7 +36,7 @@
 | --- | --- | --- |
 | 視窗 | `Shell_TrayWnd` 的子視窗 | 屬於 BarLens 的 top-level popup |
 | z-order | 隨工作列 `[推論]` | 需自行維持；點擊工作列時可能被蓋住 `[推論]` |
-| 自動隱藏、全螢幕 | 隨工作列隱藏 `[推論]` | 需自行偵測並隱藏 |
+| 自動隱藏、全螢幕 | 隨工作列隱藏 `[實測]`（全螢幕只用測試視窗） | 自行偵測並隱藏，見 [Live Preview](#live-preview) |
 | DWM Thumbnail | 依文件不支援 | 依文件支援 |
 | 預定用途 | Market | Live Preview |
 
@@ -205,7 +205,10 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
   - 以系統管理員權限執行時，Chromium 會結束原本的程序（`[推論]` 自行降權重啟），因此無法使用，BarLens 會顯示訊息後結束。
   - 這種方式播放的是一般網頁，不使用內嵌播放器 API。聲音、登入、受 DRM 保護的內容、長時間播放，以及服務條款是否允許 `[未驗證]`。廣告是否封鎖由使用者的瀏覽器決定，BarLens 不處理；也不下載影片或繞過內容保護。
 - **Overlay 會被工作列蓋住。** 工作列也是置頂視窗，使用時會移到縮圖前面；開始功能表開啟期間層級更高，一般的置頂視窗無法超過 `[實測]`（E1，2026-12-24）。BarLens 每 0.5 秒把縮圖移回最前面，所以只有層級 6 期間看不到縮圖。
-- 縮圖維持置頂，也可能蓋在全螢幕程式上 `[推論]`。Phase 2 的 Overlay Host 必須在全螢幕與工作列自動隱藏時隱藏縮圖。
+- **看不到工作列時就隱藏縮圖。** 縮圖維持置頂，不會自己跟著工作列消失。BarLens 每 0.5 秒檢查兩件事：
+  - 工作列是否完整位於主螢幕內；自動隱藏時它會滑出螢幕。
+  - 工作列前面是否有視窗蓋住整個主螢幕。全螢幕視窗出現時，Windows 會取消工作列的置頂並移到該視窗後面 `[實測]`（E1，2026-12-24，測試視窗）。最大化視窗不會蓋住整個螢幕。
+  - 忽略隱藏、cloaked 與滑鼠穿透的視窗，因此效能顯示之類的透明疊加層不會造成誤判。
 - 先用可持續更新的本機測試視窗確認 API 行為，再測試 YouTube，避免把瀏覽器的節流或內容保護誤認為 DWM 的限制。
 - Windows Graphics Capture 是備案。移除擷取邊框需要使用者同意，並在 package manifest 宣告 `graphicsCaptureWithoutBorder`。`[文件]` [IsBorderRequired](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired) 未封裝的 Portable EXE 因此可能無法移除邊框 `[推論]`。
 

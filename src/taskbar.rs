@@ -2,6 +2,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{ERROR_INVALID_WINDOW_HANDLE, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
+};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
@@ -13,9 +17,10 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetWindowRect, PostMessageW,
+    EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect,
+    IsWindowVisible, PostMessageW, WS_EX_TRANSPARENT,
 };
-use windows::core::{Error, Result, w};
+use windows::core::{BOOL, Error, Result, w};
 
 use crate::layout::{Rect, TaskbarGeometry};
 
@@ -181,6 +186,80 @@ pub fn window_rect(window: HWND) -> Result<RECT> {
     // SAFETY: `rect` is a valid output pointer.
     unsafe { GetWindowRect(window, &mut rect) }?;
     Ok(rect)
+}
+
+/// Whether the user can see the taskbar: it has not slid off its monitor, and no window in front
+/// of it covers the monitor. Maximized windows leave the taskbar free or stay behind it.
+pub fn is_exposed(taskbar: HWND) -> Result<bool> {
+    struct Search {
+        taskbar: HWND,
+        monitor: Rect,
+        is_covered: bool,
+    }
+    /// Windows arrive from front to back, so the search ends at the taskbar.
+    unsafe extern "system" fn visit(window: HWND, search: LPARAM) -> BOOL {
+        // SAFETY: `search` points to the `Search` below, which outlives EnumWindows.
+        let search = unsafe { &mut *(search.0 as *mut Search) };
+        if window == search.taskbar {
+            return false.into();
+        }
+        search.is_covered = window_rect(window)
+            .is_ok_and(|rect| to_rect(rect).contains(&search.monitor))
+            && is_opaque(window);
+        (!search.is_covered).into()
+    }
+
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `monitor` is a valid output pointer with its size filled in.
+    unsafe {
+        GetMonitorInfoW(
+            MonitorFromWindow(taskbar, MONITOR_DEFAULTTOPRIMARY),
+            &mut monitor,
+        )
+    }
+    .ok()?;
+    let monitor = to_rect(monitor.rcMonitor);
+    // An automatically hidden taskbar leaves only a few pixels on the monitor.
+    if !monitor.contains(&to_rect(window_rect(taskbar)?)) {
+        return Ok(false);
+    }
+    let mut search = Search {
+        taskbar,
+        monitor,
+        is_covered: false,
+    };
+    // SAFETY: The callback only uses `search` during this call. Stopping early reports an error.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut search as isize)) };
+    Ok(!search.is_covered)
+}
+
+/// Excludes windows nobody sees: hidden ones, cloaked ones of suspended apps or other desktops,
+/// and click-through layers such as performance overlays.
+fn is_opaque(window: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: `cloaked` matches the attribute's type and size; the handle may be stale.
+    unsafe {
+        let _ = DwmGetWindowAttribute(
+            window,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        );
+        let style = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
+        IsWindowVisible(window).as_bool() && cloaked == 0 && style & WS_EX_TRANSPARENT.0 == 0
+    }
+}
+
+fn to_rect(rect: RECT) -> Rect {
+    Rect {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    }
 }
 
 fn measure(
