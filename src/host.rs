@@ -1,4 +1,5 @@
 use std::sync::mpsc::TryRecvError;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -12,15 +13,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
+use crate::chart::Card;
 use crate::control_bar::Control;
 use crate::layout::{FreeSpace, Rect, Side};
 use crate::overlay::{self, CLOSE_VIDEO, OverlayHost, Source, VIDEO_CLICKED};
 use crate::placement::{self, VideoPlace};
 use crate::platform;
 use crate::preview::{self, SourceStatus, WindowSource};
+use crate::quotes::{self, INSTRUMENTS, Instrument};
 use crate::render::{Appearance, Renderer};
 use crate::taskbar::{self, Taskbar, TaskbarMonitor, Taskbars};
-use crate::tray::{self, MenuChoice, MenuCommand, TrayIcon};
+use crate::tray::{self, MenuChoice, MenuCommand, Submenus, TrayIcon};
 use crate::video::{Video, VideoChoice, VideoCommand, VideoControls, VideoEvent, VideoRequest};
 use crate::watchdog;
 
@@ -36,6 +39,10 @@ const VIDEO_CHANGED: u32 = WM_APP + 3;
 const OPEN_MENU: u32 = WM_APP + 4;
 /// Sent by Explorer; `lparam` holds the mouse message.
 const TRAY_ICON_USED: u32 = WM_APP + 5;
+
+const INSTRUMENT_SETTING: &str = "Instrument";
+const CHART_TIMER: usize = 2;
+const CHART_INTERVAL_MILLISECONDS: u32 = 10_000;
 
 /// In percent.
 const VOLUME_STEP: i8 = 10;
@@ -75,7 +82,8 @@ pub trait WidgetHost {
 struct EmbeddedHost {
     window: Window,
     taskbar: isize,
-    appearance: Option<Appearance>,
+    /// What the window shows.
+    drawn: Option<(Appearance, Card)>,
 }
 
 impl EmbeddedHost {
@@ -118,22 +126,27 @@ impl EmbeddedHost {
             Ok(Self {
                 window,
                 taskbar,
-                appearance: None,
+                drawn: None,
             })
         }
     }
 
-    /// Draws the widget if its appearance changed.
-    fn draw(&mut self, renderer: &Renderer, area: Rect, dpi: u32) -> Result<()> {
+    /// Draws the widget if it looks different from before.
+    fn draw(&mut self, renderer: &Renderer, area: Rect, dpi: u32, card: Card) -> Result<()> {
         let appearance = Appearance {
             width: area.width(),
             height: area.height(),
             dpi,
             is_light: platform::is_light_taskbar(),
         };
-        if self.appearance != Some(appearance) {
-            renderer.present(self.window.0, appearance)?;
-            self.appearance = Some(appearance);
+        self.draw_card(renderer, appearance, card)
+    }
+
+    fn draw_card(&mut self, renderer: &Renderer, appearance: Appearance, card: Card) -> Result<()> {
+        let wanted = (appearance, card);
+        if self.drawn.as_ref() != Some(&wanted) {
+            renderer.present(self.window.0, wanted.0, &wanted.1)?;
+            self.drawn = Some(wanted);
         }
         Ok(())
     }
@@ -168,6 +181,7 @@ struct Application {
     monitor: TaskbarMonitor,
     taskbars: Taskbars,
     host: Option<EmbeddedHost>,
+    instrument: &'static Instrument,
     // Declared before the video, whose drop waits for the browser.
     overlay: Option<OverlayHost>,
     video: Option<Video>,
@@ -236,7 +250,39 @@ impl Application {
         }
     }
 
+    fn card(&self) -> Card {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_secs() as i64);
+        let (status, session) = self
+            .instrument
+            .market
+            .status(now, &quotes::mock_calendar(now));
+        let quotes = quotes::mock_quotes(self.instrument, session.as_ref(), now);
+        Card::new(self.instrument, status, session.as_ref(), &quotes)
+    }
+
+    /// Time passes without any other event.
+    fn refresh_widget(&mut self) {
+        let card = self.card();
+        if let Some(host) = &mut self.host
+            && let Some((appearance, _)) = host.drawn
+            && let Err(error) = host.draw_card(&self.renderer, appearance, card)
+        {
+            eprintln!("cannot draw the widget: {error}");
+        }
+    }
+
+    fn show_instrument(&mut self, instrument: &'static Instrument) {
+        if let Err(error) = platform::write_setting(INSTRUMENT_SETTING, instrument.id) {
+            eprintln!("cannot save the instrument: {error}");
+        }
+        self.instrument = instrument;
+        self.refresh_widget();
+    }
+
     fn arrange_widget(&mut self, area: Option<Rect>) -> Result<()> {
+        let card = self.card();
         let (Some(taskbar), Some(area)) = (&self.taskbars.primary, area) else {
             let obstacle = self
                 .taskbars
@@ -258,7 +304,7 @@ impl Application {
             None => EmbeddedHost::mount(taskbar.window)?,
         };
         let host = self.host.insert(host);
-        host.draw(&self.renderer, area, taskbar.geometry.dpi)?;
+        host.draw(&self.renderer, area, taskbar.geometry.dpi, card)?;
         host.show(taskbar, area)?;
         println!("widget shown at {area:?}");
         Ok(())
@@ -475,8 +521,14 @@ impl Application {
             has_video,
             self.is_following,
             self.controls,
-            &texts,
-            &windows,
+            &Submenus {
+                places: texts,
+                windows,
+                instruments: INSTRUMENTS
+                    .iter()
+                    .map(|instrument| (instrument.name.into(), instrument == self.instrument))
+                    .collect(),
+            },
             self.previewed().is_some(),
         )
         .unwrap_or_else(|error| {
@@ -487,6 +539,10 @@ impl Application {
             Some(MenuChoice::Command(command)) => Some(command),
             Some(MenuChoice::Place(index)) => {
                 self.place_video(places.swap_remove(index).0);
+                None
+            }
+            Some(MenuChoice::Instrument(index)) => {
+                self.show_instrument(&INSTRUMENTS[index]);
                 None
             }
             Some(MenuChoice::Window(index)) => {
@@ -631,6 +687,9 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
         monitor: taskbar::monitor(controller.0, TASKBAR_CHANGED),
         taskbars: Taskbars::default(),
         host: None,
+        instrument: platform::read_setting(INSTRUMENT_SETTING)
+            .and_then(|id| INSTRUMENTS.iter().find(|instrument| instrument.id == id))
+            .unwrap_or(&INSTRUMENTS[0]),
         video: video.map(|request| Video::play(request, None, controller.0, VIDEO_CHANGED)),
         overlay: None,
         video_place: VideoPlace::load(),
@@ -639,6 +698,18 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
         controls: None,
     };
     application.remeasure();
+    // SAFETY: The controller window belongs to this thread and there is no callback.
+    if unsafe {
+        SetTimer(
+            Some(controller.0),
+            CHART_TIMER,
+            CHART_INTERVAL_MILLISECONDS,
+            None,
+        )
+    } == 0
+    {
+        return Err(Error::from_thread());
+    }
     // Last, so that a slow start does not count as a hang.
     watchdog::start()?;
     let mut message = MSG::default();
@@ -670,6 +741,9 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
                     CLOSE_VIDEO => application.close_video(),
                     _ => application.refresh_overlay(),
                 }
+            }
+            WM_TIMER if message.hwnd == controller.0 && message.wParam.0 == CHART_TIMER => {
+                application.refresh_widget();
             }
             WM_TIMER if message.hwnd == controller.0 => {
                 // SAFETY: The timer was set on this window by this thread.

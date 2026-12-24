@@ -1,3 +1,4 @@
+mod chart;
 mod control_bar;
 mod dwm_probe;
 mod follow;
@@ -9,9 +10,8 @@ mod placement;
 mod platform;
 mod player;
 mod preview;
+mod quotes;
 mod render;
-// The chart is going to use it. The attribute then has to go, or the build fails.
-#[cfg_attr(not(test), expect(dead_code))]
 mod sessions;
 mod taskbar;
 mod tray;

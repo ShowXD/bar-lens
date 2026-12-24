@@ -46,10 +46,13 @@ pub enum MenuChoice {
     Place(usize),
     /// The index into the windows given to `show_menu`.
     Window(usize),
+    /// The index into the instruments given to `show_menu`.
+    Instrument(usize),
 }
 
 /// The first identifier of the places. Smaller ones belong to `MenuCommand`.
 const FIRST_PLACE: usize = 100;
+const FIRST_INSTRUMENT: usize = 200;
 const FIRST_WINDOW: usize = 1000;
 
 /// A text and whether it is the current choice.
@@ -222,6 +225,13 @@ fn append_submenu(
     Ok(())
 }
 
+/// The choices of the submenus.
+pub struct Submenus {
+    pub places: Vec<MenuItem>,
+    pub windows: Vec<MenuItem>,
+    pub instruments: Vec<MenuItem>,
+}
+
 /// Shows the menu at the pointer and waits for the choice. Windows keeps dispatching messages to
 /// window procedures meanwhile, but messages meant for the caller's message loop get lost.
 pub fn show_menu(
@@ -229,8 +239,7 @@ pub fn show_menu(
     has_video: bool,
     is_following: bool,
     controls: Option<VideoControls>,
-    places: &[MenuItem],
-    windows: &[MenuItem],
+    submenus: &Submenus,
     is_previewing: bool,
 ) -> Result<Option<MenuChoice>> {
     let following = if is_following { MF_CHECKED } else { MF_STRING };
@@ -309,8 +318,21 @@ pub fn show_menu(
                 AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
             }
             if command == MenuCommand::SetUpBrowser {
-                append_submenu(&menu, w!("預覽視窗(&W)"), windows, FIRST_WINDOW, usize::MAX)?;
-                append_submenu(&menu, w!("顯示位置(&L)"), places, FIRST_PLACE, 2)?;
+                append_submenu(
+                    &menu,
+                    w!("預覽視窗(&W)"),
+                    &submenus.windows,
+                    FIRST_WINDOW,
+                    usize::MAX,
+                )?;
+                append_submenu(&menu, w!("顯示位置(&L)"), &submenus.places, FIRST_PLACE, 2)?;
+                append_submenu(
+                    &menu,
+                    w!("走勢圖商品(&Q)"),
+                    &submenus.instruments,
+                    FIRST_INSTRUMENT,
+                    usize::MAX,
+                )?;
             }
             AppendMenuW(menu.0, flags, command as usize, text)?;
         }
@@ -330,6 +352,9 @@ pub fn show_menu(
     };
     if let Some(index) = (choice.0 as usize).checked_sub(FIRST_WINDOW) {
         return Ok(Some(MenuChoice::Window(index)));
+    }
+    if let Some(index) = (choice.0 as usize).checked_sub(FIRST_INSTRUMENT) {
+        return Ok(Some(MenuChoice::Instrument(index)));
     }
     if let Some(place) = (choice.0 as usize).checked_sub(FIRST_PLACE) {
         return Ok(Some(MenuChoice::Place(place)));

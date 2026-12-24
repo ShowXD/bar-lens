@@ -34,12 +34,16 @@ fn days_in_month(year: i32, month: u32) -> Option<u32> {
 pub struct Day(i64);
 
 impl Day {
+    /// For contracts whose last day does not matter.
+    pub const DISTANT: Self = Self(i64::MAX);
+
     /// The date in Taiwan at `time`, in seconds since 1970 in UTC.
     pub fn at(time: i64) -> Self {
         Self((time + UTC_OFFSET).div_euclid(DAY))
     }
 
     /// `None` when there is no such date.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the list of holidays needs it"))]
     pub fn from_date(year: i32, month: u32, day: u32) -> Option<Self> {
         if !(1..=days_in_month(year, month)?).contains(&day) {
             return None;
@@ -55,15 +59,28 @@ impl Day {
         ))
     }
 
-    pub fn year(self) -> i32 {
+    /// The year counted from March, and the days since that March 1.
+    fn year_from_march(self) -> (i64, i64) {
         let days = self.0 + DAYS_BEFORE_1970;
         let era = days.div_euclid(146_097);
         let day_of_era = days.rem_euclid(146_097);
         let year_of_era =
             (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
         let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-        // The year that starts in March has 306 days left before January.
-        (era * 400 + year_of_era + i64::from(day_of_year >= 306)) as i32
+        (era * 400 + year_of_era, day_of_year)
+    }
+
+    pub fn year(self) -> i32 {
+        let (year, day_of_year) = self.year_from_march();
+        // January 1 is 306 days after March 1.
+        (year + i64::from(day_of_year >= 306)) as i32
+    }
+
+    pub fn month_and_day(self) -> (i64, i64) {
+        let (_, day_of_year) = self.year_from_march();
+        let month_from_march = (5 * day_of_year + 2) / 153;
+        let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+        ((month_from_march + 2) % 12 + 1, day)
     }
 
     fn is_weekend(self) -> bool {
@@ -103,6 +120,10 @@ impl Calendar {
     }
 
     /// The day an exchange assigns the session to: trades after hours belong to the next one.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the first provider of futures needs it")
+    )]
     pub fn trading_day(&self, session: &Session) -> Option<Day> {
         let start = Day::at(session.start);
         if session.kind == SessionKind::Regular {
@@ -287,6 +308,10 @@ mod tests {
         );
         for (year, month, date) in [(2024, 2, 29), (2026, 12, 31), (2027, 1, 1), (2000, 2, 29)] {
             assert_eq!(day(year, month, date).year(), year);
+            assert_eq!(
+                day(year, month, date).month_and_day(),
+                (month.into(), date.into())
+            );
         }
         assert_eq!(day(2027, 1, 1), day(2026, 12, 31).plus(1));
         assert_eq!(day(2024, 3, 1), day(2024, 2, 28).plus(2));
