@@ -40,16 +40,16 @@ const fn rgb(red: u32, green: u32, blue: u32) -> COLORREF {
     COLORREF(red | green << 8 | blue << 16)
 }
 
-struct Thumbnail(isize);
+pub struct Thumbnail(isize);
 
 impl Thumbnail {
-    fn register(destination: HWND, source: HWND) -> Result<Self> {
+    pub fn register(destination: HWND, source: HWND) -> Result<Self> {
         // SAFETY: Both handles are passed by value and validated by DWM.
         unsafe { DwmRegisterThumbnail(destination, source) }.map(Self)
     }
 
     /// Fills `destination` with `source_area`, or with the whole client area when it is `None`.
-    fn show(&self, destination: RECT, source_area: Option<RECT>) -> Result<()> {
+    pub fn show(&self, destination: RECT, source_area: Option<RECT>) -> Result<()> {
         let mut properties = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION
                 | DWM_TNP_OPACITY
@@ -188,7 +188,8 @@ unsafe extern "system" fn procedure(
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
-fn create_window(
+pub fn create_window(
+    class: PCWSTR,
     extended_style: WINDOW_EX_STYLE,
     style: WINDOW_STYLE,
     area: Rect,
@@ -198,7 +199,7 @@ fn create_window(
     unsafe {
         let window = Window(CreateWindowExW(
             extended_style,
-            PROBE_CLASS,
+            class,
             w!("BarLens DWM probe"),
             style,
             area.left,
@@ -224,6 +225,7 @@ fn create_source() -> Result<Source> {
     };
     Ok(Source {
         window: Some(create_window(
+            PROBE_CLASS,
             WS_EX_NOACTIVATE,
             WS_OVERLAPPEDWINDOW,
             area,
@@ -234,7 +236,7 @@ fn create_source() -> Result<Source> {
     })
 }
 
-fn client_area(window: HWND) -> Result<RECT> {
+pub fn client_area(window: HWND) -> Result<RECT> {
     let mut area = RECT::default();
     // SAFETY: `area` is a valid output pointer.
     unsafe { GetClientRect(window, &mut area) }?;
@@ -251,7 +253,13 @@ fn report(destination: &str, case: &str, outcome: Result<String>) {
 
 fn probe_taskbar_child(taskbar: HWND, area: Rect) -> Result<String> {
     let mut source = create_source()?;
-    let window = create_window(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP, area, None)?;
+    let window = create_window(
+        PROBE_CLASS,
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        WS_POPUP,
+        area,
+        None,
+    )?;
     let mut bounds = RECT::default();
     // SAFETY: The window belongs to this thread; WS_CHILD must be set before SetParent.
     unsafe {
@@ -285,7 +293,7 @@ fn probe_popup(
     let mut source = create_source()?;
     let source_window = source.window.as_ref().map_or(HWND::default(), |w| w.0);
     let extended = extended | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-    let window = create_window(extended, WS_POPUP, area, owner)?;
+    let window = create_window(PROBE_CLASS, extended, WS_POPUP, area, owner)?;
     let whole = client_area(window.0)?;
     let thumbnail = match Thumbnail::register(window.0, source_window) {
         Ok(thumbnail) => thumbnail,
@@ -320,6 +328,7 @@ fn probe_popup(
         bottom: 220 + SOURCE_HEIGHT,
     };
     let cover = create_window(
+        PROBE_CLASS,
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         WS_POPUP,
         cover_area,
@@ -361,20 +370,8 @@ fn probe_popup(
     Ok(())
 }
 
-pub fn run() -> Result<()> {
-    let class = WNDCLASSW {
-        lpfnWndProc: Some(procedure),
-        // SAFETY: Both calls take constants and return handles that need no cleanup.
-        hInstance: unsafe { GetModuleHandleW(None)? }.into(),
-        hbrBackground: HBRUSH(unsafe { GetStockObject(BLACK_BRUSH) }.0),
-        lpszClassName: PROBE_CLASS,
-        ..Default::default()
-    };
-    // SAFETY: The class name is static and the procedure matches the required signature.
-    if unsafe { RegisterClassW(&class) } == 0 {
-        return Err(Error::from_thread());
-    }
-
+/// Returns the taskbar and the screen area for a 16:9 picture on it. Blocks while measuring.
+pub fn taskbar_area() -> Result<(HWND, Rect)> {
     // The probe waits for the measurement, so the monitor needs no window to notify.
     let monitor = taskbar::monitor(HWND::default(), WM_NULL);
     let taskbar = monitor
@@ -396,7 +393,24 @@ pub fn run() -> Result<()> {
         right: bounds.left + place.right,
         bottom: bounds.top + place.height(),
     };
+    Ok((taskbar, area))
+}
 
+pub fn run() -> Result<()> {
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(procedure),
+        // SAFETY: Both calls take constants and return handles that need no cleanup.
+        hInstance: unsafe { GetModuleHandleW(None)? }.into(),
+        hbrBackground: HBRUSH(unsafe { GetStockObject(BLACK_BRUSH) }.0),
+        lpszClassName: PROBE_CLASS,
+        ..Default::default()
+    };
+    // SAFETY: The class name is static and the procedure matches the required signature.
+    if unsafe { RegisterClassW(&class) } == 0 {
+        return Err(Error::from_thread());
+    }
+
+    let (taskbar, area) = taskbar_area()?;
     println!("| Destination | Case | HRESULT | Observed |");
     println!("| --- | --- | --- | --- |");
     report(
