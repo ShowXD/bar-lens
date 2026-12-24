@@ -25,8 +25,9 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow,
-    IsWindowVisible, PostMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    IsWindowVisible, LSFW_LOCK, LSFW_UNLOCK, LockSetForegroundWindow, PostMessageW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, BSTR, Error, PCWSTR, Result};
 
@@ -149,6 +150,8 @@ fn play(
     report: impl Fn(VideoSource),
 ) -> Result<()> {
     let _apartment = ComApartment::enter()?;
+    // Released once the player is found, because the browser is ready by then.
+    let mut focus_lock = FocusLock::acquire();
     let browser = Browser::start(request, stop_requests)?;
     // SAFETY: COM is initialized; the interfaces are dropped before `_apartment`.
     let (automation, is_player) = unsafe {
@@ -177,6 +180,7 @@ fn play(
                 area,
             });
             last = Some(area);
+            drop(focus_lock.take());
         }
         // Without a picture the user could neither see nor close the video.
         if last.is_none() && start.elapsed() > PLAYER_SEARCH_TIMEOUT {
@@ -185,6 +189,32 @@ fn play(
         pause(stop_requests, PLAYER_SEARCH_INTERVAL)?;
     }
     Err(Error::new(E_FAIL, "the browser window was closed"))
+}
+
+/// Keeps the browser from taking the keyboard focus when it starts. Otherwise the user would type
+/// into a window nobody can see. Windows lifts the lock by itself when the user switches windows.
+struct FocusLock;
+
+impl FocusLock {
+    fn acquire() -> Option<Self> {
+        // SAFETY: Takes a constant and has no other preconditions.
+        match unsafe { LockSetForegroundWindow(LSFW_LOCK) } {
+            Ok(()) => Some(Self),
+            Err(error) => {
+                eprintln!("the browser may take the keyboard focus: {error}");
+                None
+            }
+        }
+    }
+}
+
+impl Drop for FocusLock {
+    fn drop(&mut self) {
+        // SAFETY: As above.
+        if let Err(error) = unsafe { LockSetForegroundWindow(LSFW_UNLOCK) } {
+            eprintln!("cannot release the focus lock: {error}");
+        }
+    }
 }
 
 /// The visible part of the player, relative to the browser's client area.

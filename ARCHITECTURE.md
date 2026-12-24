@@ -201,6 +201,7 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
   - 以 Brave 159.1.101.67、相同參數與全新設定檔播放一部 YouTube 公開影片（480×320、靜音、未登入）：約 40 秒內縮圖持續更新，沒有看到廣告。只測一部影片，不能推論所有影片都沒有廣告。9 個程序合計 private memory 約 709 MB，CPU 約單核心 8%；GPU 未量測。
   - `--video <網址>` 以 UI Automation 尋找 class name 含 `html5-video-player` 的元素，只顯示播放器，再置中裁成縮圖比例。這是 YouTube 網頁的內部名稱，不是公開契約；其他網站需要另外處理。
   - 啟動、尋找播放器與關閉瀏覽器都在同一個工作執行緒進行，因為每一步都可能等待數秒，在 UI thread 執行會被監看程序誤判為卡住。30 秒內找不到播放器就關閉瀏覽器，避免留下看不到也關不掉的影片。
+  - 瀏覽器啟動時會搶走鍵盤焦點，使用者的輸入會進到看不見的視窗；以 `SW_SHOWNOACTIVATE` 啟動無效 `[實測]`（E1，2026-12-24，Brave）。因此啟動前以 `LockSetForegroundWindow` 鎖定前景視窗，找到播放器後解除。使用者自行切換視窗時，Windows 會自動解除鎖定 `[文件]`（[LockSetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-locksetforegroundwindow)）。
   - 瀏覽器放進 `KILL_ON_JOB_CLOSE` 的 job object，BarLens 結束或當掉時會一起關閉。當掉時暫時設定檔會留在 `%TEMP%`。
   - 以系統管理員權限執行時，Chromium 會結束原本的程序（`[推論]` 自行降權重啟），因此無法使用，BarLens 會顯示訊息後結束。
   - 這種方式播放的是一般網頁，不使用內嵌播放器 API。聲音、登入、受 DRM 保護的內容、長時間播放，以及服務條款是否允許 `[未驗證]`。廣告是否封鎖由使用者的瀏覽器決定，BarLens 不處理；也不下載影片或繞過內容保護。
