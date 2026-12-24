@@ -7,21 +7,24 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, HWND_TOPMOST, MA_NOACTIVATE, RegisterClassW,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer, SetWindowPos, ShowWindow,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_RBUTTONUP,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, GetClientRect, HWND_TOPMOST, MA_NOACTIVATE, PostMessageW,
+    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer,
+    SetWindowPos, ShowWindow, USER_DEFAULT_SCREEN_DPI, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_CLOSE, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
+use crate::control_bar::{self, Control};
 use crate::host::{WidgetHost, Window, post};
 use crate::layout::{Rect, to_pixels};
 use crate::taskbar::{self, Taskbar};
-use crate::video::VideoSource;
+use crate::video::{VideoControls, VideoSource};
 
 const OVERLAY_CLASS: PCWSTR = w!("BarLensVideo");
 /// Posted to the overlay window. The message loop handles them, like those of the controller.
-pub const TOGGLE_SIZE: u32 = WM_APP + 16;
+/// `lparam` holds the position, as in mouse messages.
+pub const VIDEO_CLICKED: u32 = WM_APP + 16;
 pub const CLOSE_VIDEO: u32 = WM_APP + 17;
 const REFRESH_INTERVAL_MILLISECONDS: u32 = 500;
 const EXPANDED_WIDTH_DIP: i32 = 480;
@@ -109,6 +112,8 @@ pub struct OverlayHost {
     window: Window,
     source: VideoSource,
     is_expanded: bool,
+    controls: Option<VideoControls>,
+    dpi: u32,
 }
 
 impl OverlayHost {
@@ -131,6 +136,8 @@ impl OverlayHost {
             window,
             source,
             is_expanded: false,
+            controls: None,
+            dpi: USER_DEFAULT_SCREEN_DPI,
         })
     }
 
@@ -153,8 +160,24 @@ impl OverlayHost {
         self.thumbnail = None;
     }
 
-    pub fn toggle_size(&mut self) {
+    pub fn set_controls(&mut self, controls: VideoControls) {
+        self.controls = Some(controls);
+    }
+
+    /// Changes the size after a click on the picture, or returns the button at the position in
+    /// `lparam`.
+    pub fn click(&mut self, lparam: LPARAM) -> Option<Control> {
+        let (x, y) = (lparam.0 as i16, (lparam.0 >> 16) as i16);
+        let client = client_area(self.window.0).ok()?;
+        if self.is_expanded && i32::from(y) >= client.bottom - self.bar_height() {
+            return control_bar::control_at(client, self.dpi, x.into(), y.into());
+        }
         self.is_expanded = !self.is_expanded;
+        None
+    }
+
+    fn bar_height(&self) -> i32 {
+        to_pixels(control_bar::HEIGHT_DIP, self.dpi)
     }
 }
 
@@ -176,6 +199,7 @@ impl WidgetHost for OverlayHost {
         if self.is_expanded {
             area = expanded_area(area, taskbar.geometry.dpi);
         }
+        self.dpi = taskbar.geometry.dpi;
         // The taskbar is topmost too and moves in front whenever it is used, so every call moves
         // the overlay to the front again.
         // SAFETY: The window belongs to this thread.
@@ -190,10 +214,16 @@ impl WidgetHost for OverlayHost {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )?;
         }
+        let mut shape = client_area(self.window.0)?;
+        if self.is_expanded {
+            control_bar::show(self.window.0, self.controls, self.dpi);
+            shape.bottom -= self.bar_height();
+        } else {
+            control_bar::hide();
+        }
         let Some(thumbnail) = &self.thumbnail else {
             return Ok(());
         };
-        let shape = client_area(self.window.0)?;
         let source = cut_to_shape(self.source.area, shape);
         thumbnail.show(shape, Some(source))
     }
@@ -228,7 +258,18 @@ unsafe extern "system" fn procedure(
 ) -> LRESULT {
     match message {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-        WM_LBUTTONUP => post(window, TOGGLE_SIZE),
+        WM_LBUTTONUP => {
+            // SAFETY: Posts plain numbers to our own window.
+            if let Err(error) =
+                unsafe { PostMessageW(Some(window), VIDEO_CLICKED, WPARAM(0), lparam) }
+            {
+                eprintln!("cannot post message: {error}");
+            }
+        }
+        WM_PAINT if control_bar::is_shown() => {
+            control_bar::paint(window);
+            return LRESULT(0);
+        }
         WM_RBUTTONUP | WM_CLOSE => {
             post(window, CLOSE_VIDEO);
             return LRESULT(0);
@@ -259,12 +300,12 @@ fn cut_to_shape(area: Rect, shape: RECT) -> RECT {
     }
 }
 
-/// The enlarged picture above `collapsed`, aligned to its right edge.
+/// The enlarged picture and its buttons above `collapsed`, aligned to its right edge.
 fn expanded_area(collapsed: Rect, dpi: u32) -> Rect {
     let bottom = collapsed.top - to_pixels(EXPANDED_GAP_DIP, dpi);
     Rect {
         left: collapsed.right - to_pixels(EXPANDED_WIDTH_DIP, dpi),
-        top: bottom - to_pixels(EXPANDED_HEIGHT_DIP, dpi),
+        top: bottom - to_pixels(EXPANDED_HEIGHT_DIP + control_bar::HEIGHT_DIP, dpi),
         right: collapsed.right,
         bottom,
     }

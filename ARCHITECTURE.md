@@ -228,6 +228,13 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
   - 忽略隱藏、cloaked 與滑鼠穿透的視窗，因此效能顯示之類的透明疊加層不會造成誤判。
 - 先用可持續更新的本機測試視窗確認 API 行為，再測試 YouTube，避免把瀏覽器的節流或內容保護誤認為 DWM 的限制。
 - Windows Graphics Capture 是備案。移除擷取邊框需要使用者同意，並在 package manifest 宣告 `graphicsCaptureWithoutBorder`。`[文件]` [IsBorderRequired](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired) 未封裝的 Portable EXE 因此可能無法移除邊框 `[推論]`。
+- **控制影片**（#12），以下皆為 `[實測]`（E1，build 26300.10251，2026-12-24）：
+  - 播放與暫停使用系統媒體控制。跟隨時控制使用者的瀏覽器，影片會跟著變。
+  - 靜音與音量用 YouTube 的快速鍵（M、上、下）：以 UI Automation 讓播放器取得焦點，傳送按鍵，約 0.1 秒後把焦點還給原本的視窗。這段時間使用者的輸入會進到影片視窗。使用者已切換視窗時不歸還。
+  - `SetForegroundWindow` 被拒絕時仍回報成功，因此要再檢查前景視窗，失敗時改用 UI Automation 的 `SetFocus`。
+  - 按下網頁按鈕（例如直播的即時按鈕）同樣會搶走焦點，因此也要歸還。
+  - 以靜音開始的影片不會出現在系統媒體控制中，而 YouTube 會記住靜音，所以影片開始時先取消靜音。
+  - 不採用：`--remote-debugging-pipe` 會讓網頁看到 `navigator.webdriver` 為 true，可能影響使用者的帳號；Windows 的個別程式音量會影響之後開啟的 Brave；對音量滑桿設定數值無效。
 
 ## Browser Companion（選用）
 

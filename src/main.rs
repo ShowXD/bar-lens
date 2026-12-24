@@ -1,3 +1,4 @@
+mod control_bar;
 mod dwm_probe;
 mod follow;
 mod host;
@@ -5,6 +6,7 @@ mod layout;
 mod media;
 mod overlay;
 mod platform;
+mod player;
 mod render;
 mod taskbar;
 mod tray;
