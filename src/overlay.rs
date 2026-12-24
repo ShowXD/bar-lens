@@ -170,7 +170,7 @@ impl OverlayHost {
         let (x, y) = (lparam.0 as i16, (lparam.0 >> 16) as i16);
         let client = client_area(self.window.0).ok()?;
         if self.is_expanded && i32::from(y) >= client.bottom - self.bar_height() {
-            return control_bar::control_at(client, self.dpi, x.into(), y.into());
+            return control_bar::control_at(client, self.controls, self.dpi, x.into(), y.into());
         }
         self.is_expanded = !self.is_expanded;
         None

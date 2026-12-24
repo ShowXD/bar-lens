@@ -77,14 +77,20 @@ pub enum VideoCommand {
     ToggleMute,
     /// From 0 to 100.
     SetVolume(u8),
+    /// In thousandths of the video.
+    Seek(u16),
 }
 
 /// What the buttons for the video show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VideoControls {
     pub is_playing: bool,
-    /// From 0 to 100, where 0 also means muted. `None` when BarLens plays no sound itself.
+    /// BarLens plays no sound itself while it follows the user's browser.
+    pub has_sound: bool,
+    /// From 0 to 100, where 0 also means muted. `None` without sound or while it is unknown.
     pub volume: Option<u8>,
+    /// In thousandths of the video. `None` for live streams.
+    pub progress: Option<u16>,
 }
 
 pub enum VideoEvent {
@@ -346,9 +352,14 @@ fn show(
         if last.is_some() {
             let state = controlled_session(relation, media)
                 .and_then(|session| session.map(|session| session.state()).transpose());
+            let state = state.ok().flatten();
             let controls = VideoControls {
-                is_playing: matches!(state, Ok(Some(state)) if state.is_playing),
+                is_playing: state.is_some_and(|state| state.is_playing),
+                has_sound: !browser.is_muted,
                 volume,
+                progress: state
+                    .filter(|state| !state.is_live())
+                    .map(|state| (state.position / state.end * 1000.0).clamp(0.0, 1000.0) as u16),
             };
             if last_controls != Some(controls) {
                 last_controls = Some(controls);
@@ -394,6 +405,11 @@ fn execute(
         }
         VideoCommand::ToggleMute => player.toggle_mute(),
         VideoCommand::SetVolume(volume) => player.set_volume(volume),
+        VideoCommand::Seek(progress) => {
+            let session = controlled_session(relation, media)?
+                .ok_or_else(|| Error::new(E_FAIL, "nothing is playing"))?;
+            session.seek(session.state()?.end * f64::from(progress) / 1000.0)
+        }
     }
 }
 

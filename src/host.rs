@@ -256,6 +256,7 @@ impl Application {
     /// Applies what the video thread reported.
     fn update_video(&mut self) {
         let Some(video) = &self.video else { return };
+        let had_overlay = self.overlay.is_some();
         loop {
             match video.events.try_recv() {
                 Ok(_) if video.is_stopping() => {}
@@ -299,7 +300,12 @@ impl Application {
                 }
             }
         }
-        self.update();
+        // The progress changes all the time, but only a new or missing video moves the widget.
+        if had_overlay == self.overlay.is_some() {
+            self.refresh_overlay();
+        } else {
+            self.update();
+        }
     }
 
     /// Replaces the current video.
@@ -333,15 +339,19 @@ impl Application {
             Some(Control::Playing) => self.control_video(VideoCommand::TogglePlaying),
             Some(Control::Mute) => self.control_video(VideoCommand::ToggleMute),
             Some(Control::Volume(volume)) => self.control_video(VideoCommand::SetVolume(volume)),
+            Some(Control::Progress(progress)) => self.control_video(VideoCommand::Seek(progress)),
             Some(Control::Close) => self.close_video(),
             None => self.refresh_overlay(),
         }
     }
 
     fn control_video(&self, command: VideoCommand) {
-        let has_sound = self.volume().is_some();
+        let needs_sound = matches!(
+            command,
+            VideoCommand::ToggleMute | VideoCommand::SetVolume(_)
+        );
         if let Some(video) = &self.video
-            && (has_sound || command == VideoCommand::TogglePlaying)
+            && (!needs_sound || self.volume().is_some())
         {
             video.send(command);
         }
