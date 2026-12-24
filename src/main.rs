@@ -8,6 +8,7 @@ mod overlay;
 mod placement;
 mod platform;
 mod player;
+mod preview;
 mod render;
 mod taskbar;
 mod tray;

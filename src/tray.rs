@@ -44,10 +44,16 @@ pub enum MenuChoice {
     Command(MenuCommand),
     /// The index into the places given to `show_menu`.
     Place(usize),
+    /// The index into the windows given to `show_menu`.
+    Window(usize),
 }
 
 /// The first identifier of the places. Smaller ones belong to `MenuCommand`.
 const FIRST_PLACE: usize = 100;
+const FIRST_WINDOW: usize = 1000;
+
+/// A text and whether it is the current choice.
+pub type MenuItem = (String, bool);
 
 pub struct TrayIcon {
     window: HWND,
@@ -186,6 +192,36 @@ impl Drop for Menu {
     }
 }
 
+/// Adds `items` below `text`, with identifiers from `first` and a line after every `group_size`.
+fn append_submenu(
+    menu: &Menu,
+    text: PCWSTR,
+    items: &[MenuItem],
+    first: usize,
+    group_size: usize,
+) -> Result<()> {
+    // SAFETY: The strings are static or outlive the calls, which copy them.
+    unsafe {
+        let submenu = Menu(CreatePopupMenu()?);
+        for (index, (text, is_chosen)) in items.iter().enumerate() {
+            if index > 0 && index % group_size == 0 {
+                AppendMenuW(submenu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
+            }
+            let flags = if *is_chosen { MF_CHECKED } else { MF_STRING };
+            AppendMenuW(submenu.0, flags, first + index, &HSTRING::from(text))?;
+        }
+        let state = if items.is_empty() {
+            MF_GRAYED
+        } else {
+            MF_STRING
+        };
+        AppendMenuW(menu.0, MF_POPUP | state, submenu.0.0 as usize, text)?;
+        // The menu now owns the submenu and destroys it.
+        std::mem::forget(submenu);
+    }
+    Ok(())
+}
+
 /// Shows the menu at the pointer and waits for the choice. Windows keeps dispatching messages to
 /// window procedures meanwhile, but messages meant for the caller's message loop get lost.
 pub fn show_menu(
@@ -193,10 +229,16 @@ pub fn show_menu(
     has_video: bool,
     is_following: bool,
     controls: Option<VideoControls>,
-    places: &[(String, bool)],
+    places: &[MenuItem],
+    windows: &[MenuItem],
+    is_previewing: bool,
 ) -> Result<Option<MenuChoice>> {
     let following = if is_following { MF_CHECKED } else { MF_STRING };
-    let closing = if has_video { MF_STRING } else { MF_GRAYED };
+    let closing = if has_video || is_previewing {
+        MF_STRING
+    } else {
+        MF_GRAYED
+    };
     let playing = if controls.is_some() {
         MF_STRING
     } else {
@@ -240,7 +282,15 @@ pub fn show_menu(
         ),
         (MenuCommand::VolumeUp, sound, w!("音量加大(&I)")),
         (MenuCommand::VolumeDown, sound, w!("音量減小(&D)")),
-        (MenuCommand::CloseVideo, closing, w!("關閉影片(&C)")),
+        (
+            MenuCommand::CloseVideo,
+            closing,
+            if is_previewing {
+                w!("結束預覽(&C)")
+            } else {
+                w!("關閉影片(&C)")
+            },
+        ),
         (
             MenuCommand::SetUpBrowser,
             MF_STRING,
@@ -259,17 +309,8 @@ pub fn show_menu(
                 AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
             }
             if command == MenuCommand::SetUpBrowser {
-                let submenu = Menu(CreatePopupMenu()?);
-                for (index, (text, is_chosen)) in places.iter().enumerate() {
-                    if index > 0 && index % 2 == 0 {
-                        AppendMenuW(submenu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
-                    }
-                    let flags = if *is_chosen { MF_CHECKED } else { MF_STRING };
-                    AppendMenuW(submenu.0, flags, FIRST_PLACE + index, &HSTRING::from(text))?;
-                }
-                AppendMenuW(menu.0, MF_POPUP, submenu.0.0 as usize, w!("影片位置(&L)"))?;
-                // The menu now owns the submenu and destroys it.
-                std::mem::forget(submenu);
+                append_submenu(&menu, w!("預覽視窗(&W)"), windows, FIRST_WINDOW, usize::MAX)?;
+                append_submenu(&menu, w!("顯示位置(&L)"), places, FIRST_PLACE, 2)?;
             }
             AppendMenuW(menu.0, flags, command as usize, text)?;
         }
@@ -287,6 +328,9 @@ pub fn show_menu(
             None,
         )
     };
+    if let Some(index) = (choice.0 as usize).checked_sub(FIRST_WINDOW) {
+        return Ok(Some(MenuChoice::Window(index)));
+    }
     if let Some(place) = (choice.0 as usize).checked_sub(FIRST_PLACE) {
         return Ok(Some(MenuChoice::Place(place)));
     }
