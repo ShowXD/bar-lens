@@ -1,8 +1,6 @@
 //! Quotes in the form every provider delivers them, and a provider that makes them up.
 
-use std::collections::BTreeSet;
-
-use crate::sessions::{Calendar, Day, Market, Session};
+use crate::sessions::{Day, Market, Session};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Instrument {
@@ -125,26 +123,29 @@ pub fn mock_quotes(instrument: &Instrument, session: Option<&Session>, now: i64)
     }
 }
 
-/// A calendar for made-up quotes, on which every weekday around `now` is a trading day.
-pub fn mock_calendar(now: i64) -> Calendar {
-    let year = Day::at(now).year();
-    let mut calendar = Calendar::default();
-    for year in [year - 1, year] {
-        calendar.set_year(year, BTreeSet::new());
-    }
-    calendar
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
+    use crate::sessions::Calendar;
+
+    /// Without holidays.
+    fn calendar(now: i64) -> Calendar {
+        let year = Day::at(now).year();
+        let mut calendar = Calendar::default();
+        for year in [year - 1, year] {
+            calendar.set_year(year, BTreeSet::new());
+        }
+        calendar
+    }
 
     #[test]
     fn makes_up_quotes_until_now() {
         // 2026-12-24 10:00 in Taiwan, a Thursday.
         let now = 1_798_077_600;
         let taiex = &INSTRUMENTS[0];
-        let (_, session) = taiex.market.status(now, &mock_calendar(now));
+        let (_, session) = taiex.market.status(now, &calendar(now));
         let quotes = mock_quotes(taiex, session.as_ref(), now);
         assert!(quotes.is_mock);
         assert_eq!(quotes.candles.len(), 61);
@@ -159,7 +160,7 @@ mod tests {
     fn has_no_quotes_before_the_session() {
         let now = 1_798_077_600 - 2 * 3600;
         let taiex = &INSTRUMENTS[0];
-        let (_, session) = taiex.market.status(now, &mock_calendar(now));
+        let (_, session) = taiex.market.status(now, &calendar(now));
         let quotes = mock_quotes(taiex, session.as_ref(), now);
         assert_eq!(quotes.candles, []);
         assert_eq!(quotes.freshness, MarketDataFreshness::Missing);
