@@ -1,0 +1,284 @@
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
+    DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DwmRegisterThumbnail, DwmUnregisterThumbnail,
+    DwmUpdateThumbnailProperties,
+};
+use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, GetClientRect, HWND_TOPMOST, MA_NOACTIVATE, RegisterClassW,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer, SetWindowPos, ShowWindow,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_RBUTTONUP,
+    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::core::{Error, PCWSTR, Result, w};
+
+use crate::host::{WidgetHost, Window, post};
+use crate::layout::{Rect, to_pixels};
+use crate::taskbar::{self, Taskbar};
+use crate::video::VideoSource;
+
+const OVERLAY_CLASS: PCWSTR = w!("BarLensVideo");
+/// Posted to the overlay window. The message loop handles them, like those of the controller.
+pub const TOGGLE_SIZE: u32 = WM_APP + 16;
+pub const CLOSE_VIDEO: u32 = WM_APP + 17;
+const REFRESH_INTERVAL_MILLISECONDS: u32 = 500;
+const EXPANDED_WIDTH_DIP: i32 = 480;
+const EXPANDED_HEIGHT_DIP: i32 = 270;
+const EXPANDED_GAP_DIP: i32 = 12;
+
+pub struct Thumbnail(isize);
+
+impl Thumbnail {
+    pub fn register(destination: HWND, source: HWND) -> Result<Self> {
+        // SAFETY: Both handles are passed by value and validated by DWM.
+        unsafe { DwmRegisterThumbnail(destination, source) }.map(Self)
+    }
+
+    /// Fills `destination` with `source_area`, or with the whole client area when it is `None`.
+    pub fn show(&self, destination: RECT, source_area: Option<RECT>) -> Result<()> {
+        let mut properties = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION
+                | DWM_TNP_OPACITY
+                | DWM_TNP_VISIBLE
+                | DWM_TNP_SOURCECLIENTAREAONLY,
+            rcDestination: destination,
+            opacity: u8::MAX,
+            fVisible: true.into(),
+            fSourceClientAreaOnly: true.into(),
+            ..Default::default()
+        };
+        if let Some(area) = source_area {
+            properties.dwFlags |= DWM_TNP_RECTSOURCE;
+            properties.rcSource = area;
+        }
+        // SAFETY: The thumbnail is registered and `properties` outlives the call.
+        unsafe { DwmUpdateThumbnailProperties(self.0, &properties) }
+    }
+}
+
+impl Drop for Thumbnail {
+    fn drop(&mut self) {
+        // SAFETY: The thumbnail was registered by this process and is released once.
+        if let Err(error) = unsafe { DwmUnregisterThumbnail(self.0) } {
+            eprintln!("cannot unregister the thumbnail: {error}");
+        }
+    }
+}
+
+pub fn create_window(
+    class: PCWSTR,
+    extended_style: WINDOW_EX_STYLE,
+    style: WINDOW_STYLE,
+    area: Rect,
+    owner: Option<HWND>,
+) -> Result<Window> {
+    // SAFETY: The class is registered and `owner` is validated by the system.
+    unsafe {
+        let window = Window(CreateWindowExW(
+            extended_style,
+            class,
+            w!("BarLens"),
+            style,
+            area.left,
+            area.top,
+            area.width(),
+            area.height(),
+            owner,
+            None,
+            Some(GetModuleHandleW(None)?.into()),
+            None,
+        )?);
+        let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
+        Ok(window)
+    }
+}
+
+pub fn client_area(window: HWND) -> Result<RECT> {
+    let mut area = RECT::default();
+    // SAFETY: `area` is a valid output pointer.
+    unsafe { GetClientRect(window, &mut area) }?;
+    Ok(area)
+}
+
+/// A topmost window in front of the taskbar that shows a live thumbnail of another window.
+pub struct OverlayHost {
+    // Declared before the window it is registered on, so that it is released first.
+    thumbnail: Thumbnail,
+    window: Window,
+    source: VideoSource,
+    is_expanded: bool,
+}
+
+impl OverlayHost {
+    pub fn new(source: VideoSource) -> Result<Self> {
+        let nowhere = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let window = create_window(OVERLAY_CLASS, style, WS_POPUP, nowhere, None)?;
+        let thumbnail = Thumbnail::register(window.0, HWND(source.window as *mut _))?;
+        // SAFETY: The timer belongs to our window and has no callback.
+        if unsafe { SetTimer(Some(window.0), 1, REFRESH_INTERVAL_MILLISECONDS, None) } == 0 {
+            return Err(Error::from_thread());
+        }
+        Ok(Self {
+            thumbnail,
+            window,
+            source,
+            is_expanded: false,
+        })
+    }
+
+    pub fn window(&self) -> HWND {
+        self.window.0
+    }
+
+    pub fn set_source_area(&mut self, area: Rect) {
+        self.source.area = area;
+    }
+
+    pub fn toggle_size(&mut self) {
+        self.is_expanded = !self.is_expanded;
+    }
+}
+
+impl WidgetHost for OverlayHost {
+    fn show(&mut self, taskbar: &Taskbar, area: Rect) -> Result<()> {
+        let bounds = taskbar::window_rect(HWND(taskbar.window as *mut _))?;
+        let mut area = Rect {
+            left: bounds.left + area.left,
+            top: bounds.top + area.top,
+            right: bounds.left + area.right,
+            bottom: bounds.top + area.bottom,
+        };
+        if self.is_expanded {
+            area = expanded_area(area, taskbar.geometry.dpi);
+        }
+        // The taskbar is topmost too and moves in front whenever it is used, so every call moves
+        // the overlay to the front again.
+        // SAFETY: The window belongs to this thread.
+        unsafe {
+            SetWindowPos(
+                self.window.0,
+                Some(HWND_TOPMOST),
+                area.left,
+                area.top,
+                area.width(),
+                area.height(),
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )?;
+        }
+        let shape = client_area(self.window.0)?;
+        let source = cut_to_shape(self.source.area, shape);
+        self.thumbnail.show(shape, Some(source))
+    }
+
+    fn hide(&self) {
+        // SAFETY: The window belongs to this thread. The return value is the prior visibility.
+        let _ = unsafe { ShowWindow(self.window.0, SW_HIDE) };
+    }
+}
+
+pub fn register_class() -> Result<()> {
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(procedure),
+        // SAFETY: Both calls take constants and return handles that need no cleanup.
+        hInstance: unsafe { GetModuleHandleW(None)? }.into(),
+        hbrBackground: HBRUSH(unsafe { GetStockObject(BLACK_BRUSH) }.0),
+        lpszClassName: OVERLAY_CLASS,
+        ..Default::default()
+    };
+    // SAFETY: The class name is static and the procedure matches the required signature.
+    if unsafe { RegisterClassW(&class) } == 0 {
+        return Err(Error::from_thread());
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn procedure(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_LBUTTONUP => post(window, TOGGLE_SIZE),
+        WM_RBUTTONUP | WM_CLOSE => {
+            post(window, CLOSE_VIDEO);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    // SAFETY: Forwards the unmodified arguments received from the system.
+    unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+/// Cuts `area` around its center to the aspect ratio of `shape`. Pages may letterbox the video in
+/// a player of another shape, and DWM would stretch that to fill the thumbnail.
+fn cut_to_shape(area: Rect, shape: RECT) -> RECT {
+    let (width, height) = (area.width(), area.height());
+    let (shape_width, shape_height) = (shape.right - shape.left, shape.bottom - shape.top);
+    let (mut kept_width, mut kept_height) = (width, height);
+    if shape_width > 0 && shape_height > 0 {
+        kept_width = width.min(height * shape_width / shape_height);
+        kept_height = height.min(width * shape_height / shape_width);
+    }
+    let left = area.left + (width - kept_width) / 2;
+    let top = area.top + (height - kept_height) / 2;
+    RECT {
+        left,
+        top,
+        right: left + kept_width,
+        bottom: top + kept_height,
+    }
+}
+
+/// The enlarged picture above `collapsed`, aligned to its right edge.
+fn expanded_area(collapsed: Rect, dpi: u32) -> Rect {
+    let bottom = collapsed.top - to_pixels(EXPANDED_GAP_DIP, dpi);
+    Rect {
+        left: collapsed.right - to_pixels(EXPANDED_WIDTH_DIP, dpi),
+        top: bottom - to_pixels(EXPANDED_HEIGHT_DIP, dpi),
+        right: collapsed.right,
+        bottom,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHAPE: RECT = RECT {
+        left: 0,
+        top: 0,
+        right: 480,
+        bottom: 270,
+    };
+
+    fn cut(left: i32, top: i32, right: i32, bottom: i32) -> (i32, i32, i32, i32) {
+        let area = Rect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let cut = cut_to_shape(area, SHAPE);
+        (cut.left, cut.top, cut.right, cut.bottom)
+    }
+
+    #[test]
+    fn trims_the_sides_of_a_wide_player() {
+        assert_eq!(cut(0, 100, 800, 460), (80, 100, 720, 460));
+    }
+
+    #[test]
+    fn trims_the_top_and_bottom_of_a_tall_player() {
+        assert_eq!(cut(10, 0, 490, 470), (10, 100, 490, 370));
+    }
+}

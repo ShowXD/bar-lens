@@ -1,3 +1,5 @@
+use std::sync::mpsc::TryRecvError;
+
 use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -10,10 +12,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
-use crate::layout::{self, Rect};
+use crate::layout::{FreeSpace, Rect};
+use crate::overlay::{self, CLOSE_VIDEO, OverlayHost, TOGGLE_SIZE};
 use crate::platform;
 use crate::render::{Appearance, Renderer};
 use crate::taskbar::{self, Taskbar, TaskbarMonitor};
+use crate::video::{Video, VideoRequest};
 use crate::watchdog;
 
 pub const CONTROLLER_CLASS: PCWSTR = w!("BarLensController");
@@ -24,6 +28,7 @@ const WIDGET_CLASS: PCWSTR = w!("BarLensWidget");
 const TASKBAR_CHANGED: u32 = WM_APP;
 const TASKBAR_RECREATED: u32 = WM_APP + 1;
 const SETTINGS_CHANGED: u32 = WM_APP + 2;
+const VIDEO_CHANGED: u32 = WM_APP + 3;
 
 const RETRY_TIMER: usize = 1;
 const RETRY_DELAY_MILLISECONDS: u32 = 1000;
@@ -47,6 +52,13 @@ impl Drop for Window {
             }
         }
     }
+}
+
+/// A window that shows a widget on the taskbar.
+pub trait WidgetHost {
+    /// Shows the window at `area`, which is relative to the taskbar.
+    fn show(&mut self, taskbar: &Taskbar, area: Rect) -> Result<()>;
+    fn hide(&self);
 }
 
 /// A widget window mounted as a child of the taskbar.
@@ -101,10 +113,11 @@ impl EmbeddedHost {
         }
     }
 
-    fn show(&mut self, renderer: &Renderer, rect: Rect, dpi: u32) -> Result<()> {
+    /// Draws the widget if its appearance changed.
+    fn draw(&mut self, renderer: &Renderer, area: Rect, dpi: u32) -> Result<()> {
         let appearance = Appearance {
-            width: rect.width(),
-            height: rect.height(),
+            width: area.width(),
+            height: area.height(),
             dpi,
             is_light: platform::is_light_taskbar(),
         };
@@ -112,15 +125,21 @@ impl EmbeddedHost {
             renderer.present(self.window.0, appearance)?;
             self.appearance = Some(appearance);
         }
+        Ok(())
+    }
+}
+
+impl WidgetHost for EmbeddedHost {
+    fn show(&mut self, _taskbar: &Taskbar, area: Rect) -> Result<()> {
         // SAFETY: The window belongs to this thread; coordinates are relative to the taskbar.
         unsafe {
             SetWindowPos(
                 self.window.0,
                 Some(HWND_TOP),
-                rect.left,
-                rect.top,
-                rect.width(),
-                rect.height(),
+                area.left,
+                area.top,
+                area.width(),
+                area.height(),
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )
         }
@@ -138,6 +157,10 @@ struct Application {
     monitor: TaskbarMonitor,
     taskbar: Option<Taskbar>,
     host: Option<EmbeddedHost>,
+    // Declared before the video, whose drop waits for the browser.
+    overlay: Option<OverlayHost>,
+    video: Option<Video>,
+    video_area: Option<Rect>,
 }
 
 impl Application {
@@ -145,7 +168,19 @@ impl Application {
         if let Some(latest) = self.monitor.changes.try_iter().last() {
             self.taskbar = latest;
         }
-        if let Err(error) = self.arrange() {
+        let mut widget_area = None;
+        self.video_area = None;
+        if let Some(taskbar) = &self.taskbar {
+            let mut space = FreeSpace::beside_notification_area(&taskbar.geometry);
+            // The video comes first, so the other widget shrinks and hides before it.
+            if self.overlay.is_some() {
+                self.video_area = space.take_video();
+                println!("video at {:?}", self.video_area);
+            }
+            widget_area = space.take_widget();
+        }
+        self.refresh_overlay();
+        if let Err(error) = self.arrange_widget(widget_area) {
             eprintln!("cannot show the widget: {error}");
             self.host = None;
             // The taskbar rejects children while Windows raises it above normal windows, and its
@@ -165,12 +200,8 @@ impl Application {
         }
     }
 
-    fn arrange(&mut self) -> Result<()> {
-        let placement = self
-            .taskbar
-            .as_ref()
-            .and_then(|taskbar| Some((taskbar, layout::place_widget(&taskbar.geometry)?)));
-        let Some((taskbar, rect)) = placement else {
+    fn arrange_widget(&mut self, area: Option<Rect>) -> Result<()> {
+        let (Some(taskbar), Some(area)) = (&self.taskbar, area) else {
             println!("widget hidden");
             if let Some(host) = &self.host {
                 host.hide();
@@ -185,15 +216,78 @@ impl Application {
             Some(host) => host,
             None => EmbeddedHost::mount(taskbar.window)?,
         };
-        self.host
-            .insert(host)
-            .show(&self.renderer, rect, taskbar.geometry.dpi)?;
-        println!("widget shown at {rect:?}");
+        let host = self.host.insert(host);
+        host.draw(&self.renderer, area, taskbar.geometry.dpi)?;
+        host.show(taskbar, area)?;
+        println!("widget shown at {area:?}");
         Ok(())
+    }
+
+    fn refresh_overlay(&mut self) {
+        let Some(overlay) = &mut self.overlay else {
+            return;
+        };
+        let (Some(taskbar), Some(area)) = (&self.taskbar, self.video_area) else {
+            overlay.hide();
+            return;
+        };
+        if let Err(error) = overlay.show(taskbar, area) {
+            eprintln!("cannot show the video: {error}");
+            overlay.hide();
+        }
+    }
+
+    /// Applies what the video thread reported.
+    fn update_video(&mut self) {
+        let Some(video) = &self.video else { return };
+        loop {
+            match video.sources.try_recv() {
+                Ok(_) if video.is_stopping() => {}
+                Ok(source) => match &mut self.overlay {
+                    Some(overlay) => overlay.set_source_area(source.area),
+                    None => match OverlayHost::new(source) {
+                        Ok(overlay) => self.overlay = Some(overlay),
+                        Err(error) => {
+                            eprintln!("cannot show the video: {error}");
+                            self.close_video();
+                            return;
+                        }
+                    },
+                },
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    // The worker has nothing left to do, so dropping it does not block.
+                    self.video = None;
+                    self.overlay = None;
+                    break;
+                }
+            }
+        }
+        self.update();
+    }
+
+    fn is_overlay(&self, window: HWND) -> bool {
+        matches!(&self.overlay, Some(overlay) if overlay.window() == window)
+    }
+
+    fn toggle_video_size(&mut self) {
+        if let Some(overlay) = &mut self.overlay {
+            overlay.toggle_size();
+        }
+        self.refresh_overlay();
+    }
+
+    /// Hides the video at once. The browser closes in the background.
+    fn close_video(&mut self) {
+        if let Some(video) = &mut self.video {
+            video.stop();
+        }
+        self.overlay = None;
+        self.update();
     }
 }
 
-fn post(window: HWND, message: u32) {
+pub fn post(window: HWND, message: u32) {
     // SAFETY: Posts a parameterless message to our own window.
     if let Err(error) = unsafe { PostMessageW(Some(window), message, WPARAM(0), LPARAM(0)) } {
         eprintln!("cannot post message: {error}");
@@ -274,14 +368,21 @@ fn create_controller() -> Result<Window> {
     }
 }
 
-pub fn run() -> Result<()> {
+pub fn run(video: Option<VideoRequest>) -> Result<()> {
+    overlay::register_class()?;
+    // Declared before the controller, so that waiting for the browser happens after the controller
+    // is gone. The watchdog would otherwise take the wait for a hang.
+    let mut application;
     let controller = create_controller()?;
-    let mut application = Application {
+    application = Application {
         controller: controller.0,
         renderer: Renderer::new()?,
         monitor: taskbar::monitor(controller.0, TASKBAR_CHANGED),
         taskbar: None,
         host: None,
+        video: video.map(|request| Video::play(request, controller.0, VIDEO_CHANGED)),
+        overlay: None,
+        video_area: None,
     };
     // Last, so that a slow start does not count as a hang.
     watchdog::start()?;
@@ -301,6 +402,14 @@ pub fn run() -> Result<()> {
                 println!("taskbar recreated");
                 // A stopped monitor has already reported its error and hidden the widget.
                 let _ = application.monitor.remeasure.send(());
+            }
+            VIDEO_CHANGED if message.hwnd == controller.0 => application.update_video(),
+            TOGGLE_SIZE | CLOSE_VIDEO | WM_TIMER if application.is_overlay(message.hwnd) => {
+                match message.message {
+                    TOGGLE_SIZE => application.toggle_video_size(),
+                    CLOSE_VIDEO => application.close_video(),
+                    _ => application.refresh_overlay(),
+                }
             }
             WM_TIMER if message.hwnd == controller.0 => {
                 // SAFETY: The timer was set on this window by this thread.
