@@ -1,3 +1,4 @@
+mod dwm_probe;
 mod host;
 mod layout;
 mod platform;
@@ -15,7 +16,12 @@ fn main() -> ExitCode {
     if std::env::args().any(|argument| argument == "--version") {
         return ExitCode::SUCCESS;
     }
-    if let Err(error) = host::run() {
+    let outcome = if std::env::args().any(|argument| argument == "--probe-dwm") {
+        dwm_probe::run()
+    } else {
+        host::run()
+    };
+    if let Err(error) = outcome {
         eprintln!("BarLens stopped: {error}");
         return ExitCode::FAILURE;
     }

@@ -27,7 +27,7 @@ const SETTINGS_CHANGED: u32 = WM_APP + 2;
 const RETRY_TIMER: usize = 1;
 const RETRY_DELAY_MILLISECONDS: u32 = 1000;
 
-struct Window(HWND);
+pub struct Window(pub HWND);
 
 impl Window {
     fn is_alive(&self) -> bool {
