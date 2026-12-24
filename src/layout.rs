@@ -1,6 +1,9 @@
 const PREFERRED_WIDTH_DIP: i32 = 200;
 const MINIMUM_WIDTH_DIP: i32 = 96;
 const GAP_DIP: i32 = 8;
+/// At fractional scales UI Automation reports the first notification button one pixel left of
+/// the notification area that contains it.
+const ROUNDING_PIXELS: i32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
@@ -37,7 +40,7 @@ pub fn place_widget(taskbar: &TaskbarGeometry) -> Option<Rect> {
     let last_obstacle_right = taskbar
         .obstacles
         .iter()
-        .filter(|obstacle| obstacle.left < taskbar.notification_left)
+        .filter(|obstacle| obstacle.left < taskbar.notification_left - ROUNDING_PIXELS)
         .map(|obstacle| obstacle.right)
         .max()
         .unwrap_or(0);
@@ -100,6 +103,14 @@ mod tests {
     fn hides_below_minimum_width() {
         assert!(place_widget(&taskbar(96, 1585, 1697)).is_some());
         assert_eq!(place_widget(&taskbar(96, 1586, 1697)), None);
+    }
+
+    #[test]
+    fn ignores_a_notification_button_rounded_to_the_left() {
+        let mut taskbar = taskbar(144, 1090, 1587);
+        taskbar.obstacles[1].left = 1586;
+        let rect = place_widget(&taskbar).unwrap();
+        assert_eq!((rect.left, rect.right), (1275, 1575));
     }
 
     #[test]
