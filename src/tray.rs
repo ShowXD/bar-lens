@@ -1,6 +1,7 @@
 //! The notification area icon with its menu, and the clipboard text the menu refers to.
 
 use windows::Win32::Foundation::{HGLOBAL, HWND, POINT};
+use windows::Win32::Graphics::Gdi::BITMAPINFOHEADER;
 use windows::Win32::System::DataExchange::{
     CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
 };
@@ -11,13 +12,15 @@ use windows::Win32::UI::Shell::{
     NOTIFY_ICON_MESSAGE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HMENU, IDI_APPLICATION, LoadIconW,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu,
+    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
+    HICON, HMENU, LR_DEFAULTCOLOR, MF_GRAYED, MF_SEPARATOR, MF_STRING, SetForegroundWindow,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
 const ICON_ID: u32 = 1;
+const ICON_SIZE: i32 = 32;
+const ICON_FORMAT_VERSION: u32 = 0x0003_0000;
 /// Longer than any video link; protects against copying a huge text for nothing.
 const MAXIMUM_TEXT_LENGTH: usize = 4096;
 
@@ -46,12 +49,18 @@ impl TrayIcon {
         let mut data = self.data(NIF_ICON | NIF_MESSAGE | NIF_TIP);
         data.uCallbackMessage = self.message;
         copy_text(&mut data.szTip, "BarLens");
-        // SAFETY: Loads a system icon, which needs no cleanup.
-        match unsafe { LoadIconW(None, IDI_APPLICATION) } {
-            Ok(icon) => data.hIcon = icon,
-            Err(error) => eprintln!("cannot load the tray icon: {error}"),
+        match create_icon() {
+            // Explorer keeps its own copy, so the icon can be destroyed afterwards.
+            Ok(icon) => {
+                data.hIcon = icon;
+                self.send(NIM_ADD, &data);
+                // SAFETY: The icon is owned and destroyed once.
+                if let Err(error) = unsafe { DestroyIcon(icon) } {
+                    eprintln!("cannot destroy the tray icon: {error}");
+                }
+            }
+            Err(error) => eprintln!("cannot create the tray icon: {error}"),
         }
-        self.send(NIM_ADD, &data);
     }
 
     /// Must run while the window still exists. Otherwise the icon stays until it is hovered.
@@ -83,6 +92,60 @@ impl TrayIcon {
         if !unsafe { Shell_NotifyIconW(action, data) }.as_bool() {
             eprintln!("the notification area rejected the request {}", action.0);
         }
+    }
+}
+
+/// The color of an icon pixel as blue, green, red and alpha: a white line on a blue square.
+fn icon_pixel(x: i32, y: i32) -> [u8; 4] {
+    const LINE: [(i32, i32); 4] = [(5, 22), (13, 12), (19, 19), (27, 8)];
+    let is_on_line = LINE.windows(2).any(|ends| {
+        let [(start_x, start_y), (end_x, end_y)] = [ends[0], ends[1]];
+        let line_y = start_y + (end_y - start_y) * (x - start_x) / (end_x - start_x);
+        (start_x..=end_x).contains(&x) && (y - line_y).abs() <= 2
+    });
+    if is_on_line {
+        [255, 255, 255, 255]
+    } else {
+        [212, 120, 0, 255]
+    }
+}
+
+fn create_icon() -> Result<HICON> {
+    let header = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: ICON_SIZE,
+        // An icon counts the rows of its color and its mask bitmap together.
+        biHeight: ICON_SIZE * 2,
+        biPlanes: 1,
+        biBitCount: 32,
+        ..Default::default()
+    };
+    // SAFETY: The header consists of integers without padding.
+    let header = unsafe {
+        std::slice::from_raw_parts(
+            (&raw const header).cast::<u8>(),
+            size_of::<BITMAPINFOHEADER>(),
+        )
+    };
+    let mut resource = header.to_vec();
+    // Bitmap rows run from bottom to top.
+    for y in (0..ICON_SIZE).rev() {
+        for x in 0..ICON_SIZE {
+            resource.extend(icon_pixel(x, y));
+        }
+    }
+    // The mask has one bit per pixel. Zero leaves the transparency to the alpha channel.
+    resource.resize(resource.len() + (ICON_SIZE * ICON_SIZE / 8) as usize, 0);
+    // SAFETY: `resource` holds a complete icon of the given size; the version is a constant.
+    unsafe {
+        CreateIconFromResourceEx(
+            &resource,
+            true,
+            ICON_FORMAT_VERSION,
+            ICON_SIZE,
+            ICON_SIZE,
+            LR_DEFAULTCOLOR,
+        )
     }
 }
 

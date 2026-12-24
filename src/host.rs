@@ -207,7 +207,11 @@ impl Application {
 
     fn arrange_widget(&mut self, area: Option<Rect>) -> Result<()> {
         let (Some(taskbar), Some(area)) = (&self.taskbar, area) else {
-            println!("widget hidden");
+            let obstacle = self
+                .taskbar
+                .as_ref()
+                .and_then(|taskbar| taskbar.geometry.last_obstacle());
+            println!("widget hidden, last obstacle: {obstacle:?}");
             if let Some(host) = &self.host {
                 host.hide();
             }
