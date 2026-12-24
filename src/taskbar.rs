@@ -346,7 +346,7 @@ pub fn is_exposed(taskbar: HWND) -> Result<bool> {
 
 /// Excludes windows nobody sees: hidden ones, cloaked ones of suspended apps or other desktops,
 /// and click-through layers such as performance overlays.
-fn is_opaque(window: HWND) -> bool {
+pub fn is_opaque(window: HWND) -> bool {
     let mut cloaked = 0u32;
     // SAFETY: `cloaked` matches the attribute's type and size; the handle may be stale.
     unsafe {

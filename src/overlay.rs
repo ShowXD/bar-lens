@@ -1,4 +1,4 @@
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{E_INVALIDARG, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
     DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DwmRegisterThumbnail, DwmUnregisterThumbnail,
@@ -18,8 +18,12 @@ use windows::core::{Error, PCWSTR, Result, w};
 use crate::control_bar::{self, Control};
 use crate::host::{WidgetHost, Window, post};
 use crate::layout::{Rect, to_pixels};
+use crate::preview::{self, SourceStatus, WindowSource};
 use crate::taskbar::{self, Taskbar};
 use crate::video::{VideoControls, VideoSource};
+
+/// Lets the notice below the last picture of a minimized window show through.
+const MINIMIZED_OPACITY: u8 = 90;
 
 const OVERLAY_CLASS: PCWSTR = w!("BarLensVideo");
 /// Posted to the overlay window. The message loop handles them, like those of the controller.
@@ -40,14 +44,14 @@ impl Thumbnail {
     }
 
     /// Fills `destination` with `source_area`, or with the whole client area when it is `None`.
-    pub fn show(&self, destination: RECT, source_area: Option<RECT>) -> Result<()> {
+    pub fn show(&self, destination: RECT, source_area: Option<RECT>, opacity: u8) -> Result<()> {
         let mut properties = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION
                 | DWM_TNP_OPACITY
                 | DWM_TNP_VISIBLE
                 | DWM_TNP_SOURCECLIENTAREAONLY,
             rcDestination: destination,
-            opacity: u8::MAX,
+            opacity,
             fVisible: true.into(),
             fSourceClientAreaOnly: true.into(),
             ..Default::default()
@@ -64,7 +68,10 @@ impl Thumbnail {
 impl Drop for Thumbnail {
     fn drop(&mut self) {
         // SAFETY: The thumbnail was registered by this process and is released once.
-        if let Err(error) = unsafe { DwmUnregisterThumbnail(self.0) } {
+        if let Err(error) = unsafe { DwmUnregisterThumbnail(self.0) }
+            // DWM releases the thumbnail itself when the source closes.
+            && error.code() != E_INVALIDARG
+        {
             eprintln!("cannot unregister the thumbnail: {error}");
         }
     }
@@ -105,19 +112,36 @@ pub fn client_area(window: HWND) -> Result<RECT> {
     Ok(area)
 }
 
+#[derive(Clone, Copy)]
+pub enum Source {
+    Video(VideoSource),
+    Window(WindowSource),
+}
+
+impl Source {
+    fn window(&self) -> HWND {
+        match self {
+            Self::Video(video) => HWND(video.window as *mut _),
+            Self::Window(source) => source.window(),
+        }
+    }
+}
+
 /// A topmost window in front of the taskbar that shows a live thumbnail of another window.
 pub struct OverlayHost {
     // Declared before the window it is registered on, so that it is released first.
     thumbnail: Option<Thumbnail>,
     window: Window,
-    source: VideoSource,
+    source: Source,
+    /// The last client area of a previewed window. Minimized windows have none.
+    window_area: RECT,
     is_expanded: bool,
     controls: Option<VideoControls>,
     dpi: u32,
 }
 
 impl OverlayHost {
-    pub fn new(source: VideoSource) -> Result<Self> {
+    pub fn new(source: Source) -> Result<Self> {
         let nowhere = Rect {
             left: 0,
             top: 0,
@@ -126,15 +150,16 @@ impl OverlayHost {
         };
         let style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         let window = create_window(OVERLAY_CLASS, style, WS_POPUP, nowhere, None)?;
-        let thumbnail = Thumbnail::register(window.0, HWND(source.window as *mut _))?;
         // SAFETY: The timer belongs to our window and has no callback.
         if unsafe { SetTimer(Some(window.0), 1, REFRESH_INTERVAL_MILLISECONDS, None) } == 0 {
             return Err(Error::from_thread());
         }
         Ok(Self {
-            thumbnail: Some(thumbnail),
+            // `show` registers it.
+            thumbnail: None,
             window,
             source,
+            window_area: RECT::default(),
             is_expanded: false,
             controls: None,
             dpi: USER_DEFAULT_SCREEN_DPI,
@@ -145,14 +170,69 @@ impl OverlayHost {
         self.window.0
     }
 
-    /// Shows another part of the source, or another source in the same place.
-    pub fn set_source(&mut self, source: VideoSource) -> Result<()> {
-        if self.thumbnail.is_none() || source.window != self.source.window {
-            let window = HWND(source.window as *mut _);
-            self.thumbnail = Some(Thumbnail::register(self.window.0, window)?);
+    /// The previewed window, or `None` for a video.
+    pub fn previewed(&self) -> Option<&WindowSource> {
+        match &self.source {
+            Source::Video(_) => None,
+            Source::Window(source) => Some(source),
+        }
+    }
+
+    /// Shows another part of the video, or another video in the same place.
+    pub fn set_video(&mut self, video: VideoSource) -> Result<()> {
+        let source = Source::Video(video);
+        if self.thumbnail.is_none() || source.window() != self.source.window() {
+            self.thumbnail = Some(Thumbnail::register(self.window.0, source.window())?);
         }
         self.source = source;
         Ok(())
+    }
+
+    fn show_video(&self, video: VideoSource) -> Result<()> {
+        preview::hide_notice();
+        let mut shape = client_area(self.window.0)?;
+        if self.is_expanded {
+            control_bar::show(self.window.0, self.controls, self.dpi);
+            shape.bottom -= self.bar_height();
+        } else {
+            control_bar::hide();
+        }
+        let Some(thumbnail) = &self.thumbnail else {
+            return Ok(());
+        };
+        thumbnail.show(shape, Some(cut_to_shape(video.area, shape)), u8::MAX)
+    }
+
+    fn show_window(&mut self, source: WindowSource) -> Result<()> {
+        control_bar::hide();
+        let status = source.status();
+        preview::show_notice(self.window.0, status, self.dpi);
+        let opacity = match status {
+            SourceStatus::Available => u8::MAX,
+            SourceStatus::Minimized => MINIMIZED_OPACITY,
+            SourceStatus::Closed | SourceStatus::Protected => {
+                self.thumbnail = None;
+                return Ok(());
+            }
+        };
+        if status == SourceStatus::Available {
+            self.window_area = client_area(source.window())?;
+        }
+        let whole = client_area(self.window.0)?;
+        let whole = Rect {
+            left: 0,
+            top: 0,
+            right: whole.right,
+            bottom: whole.bottom,
+        };
+        let thumbnail = match self.thumbnail.take() {
+            Some(thumbnail) => thumbnail,
+            None => Thumbnail::register(self.window.0, source.window())?,
+        };
+        // Cutting the overlay to the shape of the window leaves the rest black.
+        let shown = thumbnail.show(cut_to_shape(whole, self.window_area), None, opacity);
+        self.thumbnail = Some(thumbnail);
+        shown
     }
 
     /// Stays black until the next source is set.
@@ -214,18 +294,10 @@ impl WidgetHost for OverlayHost {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )?;
         }
-        let mut shape = client_area(self.window.0)?;
-        if self.is_expanded {
-            control_bar::show(self.window.0, self.controls, self.dpi);
-            shape.bottom -= self.bar_height();
-        } else {
-            control_bar::hide();
+        match self.source {
+            Source::Video(video) => self.show_video(video),
+            Source::Window(source) => self.show_window(source),
         }
-        let Some(thumbnail) = &self.thumbnail else {
-            return Ok(());
-        };
-        let source = cut_to_shape(self.source.area, shape);
-        thumbnail.show(shape, Some(source))
     }
 
     fn hide(&self) {
@@ -268,6 +340,10 @@ unsafe extern "system" fn procedure(
         }
         WM_PAINT if control_bar::is_shown() => {
             control_bar::paint(window);
+            return LRESULT(0);
+        }
+        WM_PAINT if preview::has_notice() => {
+            preview::paint(window);
             return LRESULT(0);
         }
         WM_RBUTTONUP | WM_CLOSE => {

@@ -194,7 +194,8 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
 ## Live Preview
 
 - 使用 Overlay Host 與 DWM Thumbnail。`rcSource` 可指定來源區域，`fSourceClientAreaOnly` 可只取工作區。`[文件]` [DWM_THUMBNAIL_PROPERTIES](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ns-dwmapi-dwm_thumbnail_properties)
-- 來源被遮蔽時縮圖持續更新；最小化時停在最後畫面；關閉後變黑，縮圖 handle 同時失效；來源縮放後必須重新設定 `rcSource` `[實測]`（E1，2026-12-24，本機測試視窗）。受內容保護時的畫面 `[未驗證]`，不嘗試繞過。
+- 來源被遮蔽時縮圖持續更新；最小化時停在最後畫面；關閉後變黑，縮圖 handle 同時失效；來源縮放後必須重新設定 `rcSource` `[實測]`（E1，2026-12-24，本機測試視窗）。程式以 `SetWindowDisplayAffinity` 禁止擷取時，BarLens 以 `GetWindowDisplayAffinity` 偵測並移除縮圖 `[實測]`（E1，2026-12-24，本機測試視窗）；DRM 內容的畫面 `[未驗證]`，不嘗試繞過。
+- 視窗預覽以 `ShowWindowAsync` 還原來源，不等待對方程式，避免卡住 UI thread。視窗以控制代碼與程序識別碼共同辨識，因為 Windows 會重複使用控制代碼。視窗標題只顯示在選單中，不寫入日誌。
 - 瀏覽器的子母畫面視窗不會比原分頁存活更久，關閉分頁就會一起關閉 `[文件]`（[Chrome](https://developer.chrome.com/docs/web-platform/document-picture-in-picture)、[WICG](https://wicg.github.io/document-picture-in-picture/)，2026-12-24 查證）。因此只靠縮圖時，來源分頁必須保持開啟。
 - 使用 YouTube 內嵌播放器 API 的做法受到限制：內嵌播放器至少 200×200 px、不得遮蓋、須以 HTTP Referer 表明身分 `[文件]`（[Required Minimum Functionality](https://developers.google.com/youtube/terms/required-minimum-functionality)，2026-12-24 查證），也不得在播放器未顯示時播放 `[文件]`（[Developer Policies](https://developers.google.com/youtube/terms/developer-policies)，2026-12-24 查證）。工作列高 48 px，放不下符合規定的播放器。
 - **採用做法：螢幕外的瀏覽器視窗。** BarLens 以獨立的使用者資料夾開啟一個 Edge 應用程式視窗，移到螢幕外，再用 DWM Thumbnail 顯示。使用者自己的瀏覽器與分頁可以關閉。`[實測]`（E1，2026-12-24，本機合成影片）：

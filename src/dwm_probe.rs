@@ -202,7 +202,7 @@ fn probe_taskbar_child(taskbar: HWND, area: Rect) -> Result<String> {
     report("taskbar child", "mounted", Ok("-".into()));
     let source_window = source.window.as_ref().map_or(HWND::default(), |w| w.0);
     let thumbnail = Thumbnail::register(window.0, source_window)?;
-    thumbnail.show(client_area(window.0)?, None)?;
+    thumbnail.show(client_area(window.0)?, None, u8::MAX)?;
     Ok(source.observe(area))
 }
 
@@ -225,7 +225,7 @@ fn probe_popup(
         }
     };
     let check = |case: &str, source: &mut Source, source_area: Option<RECT>| {
-        let shown = thumbnail.show(whole, source_area);
+        let shown = thumbnail.show(whole, source_area, u8::MAX);
         report(name, case, shown.map(|()| source.observe(area)));
     };
 

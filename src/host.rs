@@ -14,9 +14,10 @@ use windows::core::{Error, PCWSTR, Result, w};
 
 use crate::control_bar::Control;
 use crate::layout::{FreeSpace, Rect, Side};
-use crate::overlay::{self, CLOSE_VIDEO, OverlayHost, VIDEO_CLICKED};
+use crate::overlay::{self, CLOSE_VIDEO, OverlayHost, Source, VIDEO_CLICKED};
 use crate::placement::{self, VideoPlace};
 use crate::platform;
+use crate::preview::{self, SourceStatus, WindowSource};
 use crate::render::{Appearance, Renderer};
 use crate::taskbar::{self, Taskbar, TaskbarMonitor, Taskbars};
 use crate::tray::{self, MenuChoice, MenuCommand, TrayIcon};
@@ -300,8 +301,12 @@ impl Application {
                 Ok(VideoEvent::FollowingEnded) => self.is_following = false,
                 Ok(VideoEvent::Player(source)) => {
                     let shown = match &mut self.overlay {
-                        Some(overlay) => overlay.set_source(source),
-                        None => OverlayHost::new(source).map(|new| self.overlay = Some(new)),
+                        Some(overlay) => overlay.set_video(source),
+                        None => OverlayHost::new(Source::Video(source)).and_then(|mut new| {
+                            new.set_video(source)?;
+                            self.overlay = Some(new);
+                            Ok(())
+                        }),
                     };
                     if let Err(error) = shown {
                         eprintln!("cannot show the video: {error}");
@@ -317,7 +322,10 @@ impl Application {
                 Err(TryRecvError::Disconnected) => {
                     // The worker has nothing left to do, so dropping it does not block.
                     self.video = None;
-                    self.overlay = None;
+                    // A preview may have replaced the video while its browser was closing.
+                    if self.previewed().is_none() {
+                        self.overlay = None;
+                    }
                     self.is_following = false;
                     self.controls = None;
                     self.remeasure();
@@ -352,10 +360,31 @@ impl Application {
         self.remeasure();
     }
 
-    /// Only a playing video is worth the queries for a second taskbar.
+    fn previewed(&self) -> Option<&WindowSource> {
+        self.overlay.as_ref().and_then(OverlayHost::previewed)
+    }
+
+    /// Replaces the video or the previewed window.
+    fn preview_window(&mut self, source: WindowSource) {
+        self.stop_video();
+        if self.video_place.monitor.is_some() {
+            // Hides the preview until the other taskbar is measured.
+            self.taskbars.video = None;
+        }
+        match OverlayHost::new(Source::Window(source)) {
+            Ok(overlay) => self.overlay = Some(overlay),
+            Err(error) => {
+                eprintln!("cannot preview the window: {error}");
+                self.tray.show_error("無法預覽視窗", &error.message());
+            }
+        }
+    }
+
+    /// Only something to show is worth the queries for a second taskbar.
     fn remeasure(&self) {
         let is_playing = matches!(&self.video, Some(video) if !video.is_stopping());
-        let monitor = self.video_place.monitor.clone().filter(|_| is_playing);
+        let is_needed = is_playing || self.previewed().is_some();
+        let monitor = self.video_place.monitor.clone().filter(|_| is_needed);
         // A stopped monitor has already reported its error and hidden the widgets.
         let _ = self.monitor.remeasure.send(monitor);
     }
@@ -374,6 +403,15 @@ impl Application {
     }
 
     fn click_video(&mut self, position: LPARAM) {
+        if let Some(source) = self.previewed() {
+            if source.status() == SourceStatus::Closed {
+                post(self.controller, OPEN_MENU);
+            } else if let Err(error) = source.activate() {
+                eprintln!("cannot return to the previewed window: {error}");
+                self.tray.show_error("無法切換到視窗", &error.message());
+            }
+            return;
+        }
         let control = self
             .overlay
             .as_mut()
@@ -427,12 +465,19 @@ impl Application {
             .iter()
             .map(|(place, text)| (text.clone(), *place == current))
             .collect();
+        let mut sources = preview::sources();
+        let windows: Vec<_> = sources
+            .iter()
+            .map(|(source, title)| (title.clone(), Some(source) == self.previewed()))
+            .collect();
         let choice = tray::show_menu(
             self.controller,
             has_video,
             self.is_following,
             self.controls,
             &texts,
+            &windows,
+            self.previewed().is_some(),
         )
         .unwrap_or_else(|error| {
             eprintln!("cannot show the menu: {error}");
@@ -442,6 +487,10 @@ impl Application {
             Some(MenuChoice::Command(command)) => Some(command),
             Some(MenuChoice::Place(index)) => {
                 self.place_video(places.swap_remove(index).0);
+                None
+            }
+            Some(MenuChoice::Window(index)) => {
+                self.preview_window(sources.swap_remove(index).0);
                 None
             }
             None => None,
@@ -470,14 +519,18 @@ impl Application {
 
     /// Hides the video at once. The browser closes in the background.
     fn close_video(&mut self) {
+        self.stop_video();
+        self.remeasure();
+        self.update();
+    }
+
+    fn stop_video(&mut self) {
         if let Some(video) = &mut self.video {
             video.stop();
         }
         self.overlay = None;
         self.is_following = false;
         self.controls = None;
-        self.remeasure();
-        self.update();
     }
 }
 

@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Gdi::{
     DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FF_DONTCARE, FW_NORMAL, FillRect,
     HDC, HGDIOBJ, InvalidateRect, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
-use windows::core::{Result, w};
+use windows::core::{PCWSTR, Result, w};
 
 use crate::layout::{Rect, to_pixels};
 use crate::overlay::client_area;
@@ -27,11 +27,11 @@ const DISABLED: COLORREF = COLORREF(0x0070_7070);
 const PROGRESS: COLORREF = COLORREF(0x00ff_c260);
 
 // From the font Segoe Fluent Icons, which is part of Windows 11.
-const PLAY: char = '\u{E768}';
-const PAUSE: char = '\u{E769}';
-const SOUND: char = '\u{E767}';
-const MUTED: char = '\u{E74F}';
-const CLOSE: char = '\u{E8BB}';
+const PLAY: &str = "\u{E768}";
+const PAUSE: &str = "\u{E769}";
+const SOUND: &str = "\u{E767}";
+const MUTED: &str = "\u{E74F}";
+const CLOSE: &str = "\u{E8BB}";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
@@ -205,10 +205,35 @@ fn draw(canvas: HDC, window: HWND, bar: Bar) -> Result<()> {
         draw_slider(area, progress.unwrap_or(0).into(), 1000, PROGRESS);
     }
 
-    // SAFETY: The font name is static. The font is deselected and deleted before returning.
+    let playing = (
+        if is_playing { PAUSE } else { PLAY },
+        layout.playing,
+        bar.controls.is_some(),
+    );
+    let mute = layout.sound.as_ref().map(|sound| {
+        (
+            if volume == Some(0) { MUTED } else { SOUND },
+            sound.mute,
+            volume.is_some(),
+        )
+    });
+    let close = (CLOSE, layout.close, true);
+    let font = w!("Segoe Fluent Icons");
+    let height = to_pixels(GLYPH_HEIGHT_DIP, bar.dpi);
+    for (glyph, area, is_enabled) in [Some(playing), mute, Some(close)].into_iter().flatten() {
+        draw_text(canvas, area, font, height, color(is_enabled), glyph);
+    }
+    Ok(())
+}
+
+/// Draws one line in the middle of `area`.
+pub fn draw_text(canvas: HDC, area: Rect, font: PCWSTR, height: i32, color: COLORREF, text: &str) {
+    let mut text: Vec<u16> = text.encode_utf16().collect();
+    let mut area = to_native(area);
+    // SAFETY: Callers pass static font names. The font is deselected and deleted before returning.
     unsafe {
         let font = CreateFontW(
-            -to_pixels(GLYPH_HEIGHT_DIP, bar.dpi),
+            -height,
             0,
             0,
             0,
@@ -221,38 +246,20 @@ fn draw(canvas: HDC, window: HWND, bar: Bar) -> Result<()> {
             Default::default(),
             CLEARTYPE_QUALITY,
             FF_DONTCARE.0.into(),
-            w!("Segoe Fluent Icons"),
+            font,
         );
         let previous = SelectObject(canvas, font.into());
         SetBkMode(canvas, TRANSPARENT);
-        let playing = (
-            if is_playing { PAUSE } else { PLAY },
-            layout.playing,
-            bar.controls.is_some(),
+        SetTextColor(canvas, color);
+        DrawTextW(
+            canvas,
+            &mut text,
+            &mut area,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
-        let mute = layout.sound.as_ref().map(|sound| {
-            (
-                if volume == Some(0) { MUTED } else { SOUND },
-                sound.mute,
-                volume.is_some(),
-            )
-        });
-        let close = (CLOSE, layout.close, true);
-        for (glyph, area, is_enabled) in [Some(playing), mute, Some(close)].into_iter().flatten() {
-            SetTextColor(canvas, color(is_enabled));
-            let mut text = [glyph as u16];
-            let mut area = to_native(area);
-            DrawTextW(
-                canvas,
-                &mut text,
-                &mut area,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-        }
         SelectObject(canvas, previous);
         let _ = DeleteObject(font.into());
     }
-    Ok(())
 }
 
 fn fill(canvas: HDC, area: Rect, color: COLORREF) {
