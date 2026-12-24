@@ -149,6 +149,8 @@ Windows Platform（唯一含 unsafe 的層）
 2. 呼叫 `SetParent` 前先清除 `WS_POPUP` 並設定 `WS_CHILD`，因為 `SetParent` 不會自行修改這兩個樣式。`[文件]` [SetParent](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setparent)
 3. 呼叫後以 `GetParent` 確認結果。原父視窗是桌面時，`SetParent` 的回傳值不能單獨用來判斷成敗 `[推論]`。
 
+開啟開始功能表後，Windows 會把 `Shell_TrayWnd` 的視窗層級（未公開的 `GetWindowBand`）由 1 提高到 6，關閉後不一定立即恢復。這段期間 `SetParent` 回傳 `0x80070057`，直接以工作列為父視窗呼叫 `CreateWindowEx` 則回傳 `0x80070005`；已掛載的子視窗不受影響 `[實測]`（E1，2026-12-24）。因此掛載失敗後每秒重試，不改用其他方式繞過。
+
 `Shell_TrayWnd` 這個類別名稱以及把它當父視窗的做法，都不是公開契約。TrafficMonitor 與 ComposeWindowsTaskBar 採用相同做法，表示不需要 DLL Injection 也能做到 `[推論]`。
 
 ### DPI
@@ -161,7 +163,7 @@ DPI 值與 DPI Awareness Context 是兩回事，必須分別驗證：
 | 讀取方式 | `GetDpiForWindow` | `GetWindowDpiAwarenessContext`，再用 `AreDpiAwarenessContextsEqual` 比較 |
 | 出錯時的現象 | 尺寸或位置錯誤 | 模糊，或座標被系統虛擬化 |
 
-兩個視窗的 DPI 值相同，不代表 awareness context 相同。E1 只讀過 DPI 值（96），**沒有讀過工作列的 awareness context** `[未驗證]`。
+兩個視窗的 DPI 值相同，不代表 awareness context 相同。E1 的工作列在 96 DPI 時為 Per-Monitor V2 `[實測]`；其他縮放比例尚未測試。
 
 父子視窗分屬不同程序且 awareness 模式不同時，`SetParent` 會強制重設子視窗程序的模式。`[文件]` [SetParent](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setparent) 所以程式會以 manifest 宣告 Per-Monitor V2，並在 `SetParent` 前後各記錄一次兩個視窗的兩種數值。記錄格式見 [ROADMAP.md](ROADMAP.md#dpi-紀錄)。
 
@@ -179,6 +181,8 @@ E1 的觀察 `[實測]`：
 
 - 工作列按鈕沒有各自的 `HWND`，需透過 UI Automation 取得位置 `[推論]`。
 - UI Automation 的類別名稱（例如 `Taskbar.TaskListButtonAutomationPeer`）未公開，可能隨版本改變。
+- UI Automation 樹中，容器的類型是 `Pane`，按鈕則不是 `[實測]`。因此所有非 `Pane` 元素都視為障礙物，不認識的元素只會讓元件縮小或隱藏。
+- 每秒執行 UI Automation 查詢，會讓 Explorer 的 CPU 從約 0.4% 升到 2.1% `[實測]`。所以平時只用 Win32 檢查開始按鈕與通知區，移動時或每 5 秒才查詢。
 - 安全條件是「不重疊任何已知按鈕」。無法確認時就隱藏元件。
 
 Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，因此從 Phase 1 起遵守：
@@ -193,13 +197,22 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
 
 - Windows 8 起，子視窗支援 `WS_EX_LAYERED`。`[文件]` [Extended Window Styles](https://learn.microsoft.com/en-us/windows/win32/winmsg/extended-window-styles)
 - Phase 1 用 Direct2D 畫到 32-bit 點陣圖，再以 `UpdateLayeredWindow` 顯示，不需要常駐的 swap chain。
+- 使用 Direct2D 的軟體繪圖。改用後 private memory 從 36 MB 降到 6 MB `[實測]`。
 - DirectComposition 也能綁定同程序的子視窗，是效能不足時的備案。`[文件]` [CreateTargetForHwnd](https://learn.microsoft.com/en-us/windows/win32/api/dcomp/nf-dcomp-idcompositiondevice-createtargetforhwnd)
-- 在工作列上能否正確呈現透明效果 `[未驗證]`。
+- 透明效果在 E1 的工作列上呈現正確 `[實測]`。
 
 ## Live Preview
 
 - 使用 Overlay Host 與 DWM Thumbnail。`rcSource` 可指定來源區域，`fSourceClientAreaOnly` 可只取工作區。`[文件]` [DWM_THUMBNAIL_PROPERTIES](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ns-dwmapi-dwm_thumbnail_properties)
 - 來源最小化、被遮蔽，或受內容保護時的畫面 `[未驗證]`。不嘗試繞過內容保護。
+- 瀏覽器的子母畫面視窗不會比原分頁存活更久，關閉分頁就會一起關閉 `[文件]`（[Chrome](https://developer.chrome.com/docs/web-platform/document-picture-in-picture)、[WICG](https://wicg.github.io/document-picture-in-picture/)，2026-12-24 查證）。因此只靠縮圖時，來源分頁必須保持開啟。
+- 使用 YouTube 內嵌播放器 API 的做法受到限制：內嵌播放器至少 200×200 px、不得遮蓋、須以 HTTP Referer 表明身分 `[文件]`（[Required Minimum Functionality](https://developers.google.com/youtube/terms/required-minimum-functionality)，2026-12-24 查證），也不得在播放器未顯示時播放 `[文件]`（[Developer Policies](https://developers.google.com/youtube/terms/developer-policies)，2026-12-24 查證）。工作列高 48 px，放不下符合規定的播放器。
+- **候選做法：螢幕外的瀏覽器視窗。** BarLens 以獨立的使用者資料夾開啟一個 Edge 應用程式視窗，移到螢幕外，再用 DWM Thumbnail 顯示。使用者自己的瀏覽器與分頁可以關閉。`[實測]`（E1，2026-12-24，本機合成影片）：
+  - 預設參數：頁面變成 `hidden`，影片停止更新，縮圖全黑。
+  - 加上 `--disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows --disable-renderer-backgrounding`：頁面維持 `visible`，影片約 30 fps，縮圖持續更新。沒有逐一確認哪個參數是必要的，這些參數也可能隨 Edge 版本改變。
+  - 以 Brave 159.1.101.67、相同參數與全新設定檔播放一部 YouTube 公開影片（480×320、靜音、未登入）：約 40 秒內縮圖持續更新，沒有看到廣告。只測一部影片，不能推論所有影片都沒有廣告。9 個程序合計 private memory 約 709 MB，CPU 約單核心 8%；GPU 未量測。
+  - 縮圖包含標題列、Brave 提示列與 YouTube 頁首，影片下半部也在視窗範圍外。需要裁切到播放器，並調整來源視窗的大小；來源在螢幕外，尺寸不影響使用者。
+  - 這種方式播放的是一般網頁，不使用內嵌播放器 API。聲音、登入、受 DRM 保護的內容、長時間播放，以及服務條款是否允許 `[未驗證]`。廣告是否封鎖由使用者的瀏覽器決定，BarLens 不處理；也不下載影片或繞過內容保護。
 - 先用可持續更新的本機測試視窗確認 API 行為，再測試 YouTube，避免把瀏覽器的節流或內容保護誤認為 DWM 的限制。
 - Windows Graphics Capture 是備案。移除擷取邊框需要使用者同意，並在 package manifest 宣告 `graphicsCaptureWithoutBorder`。`[文件]` [IsBorderRequired](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired) 未封裝的 Portable EXE 因此可能無法移除邊框 `[推論]`。
 
@@ -340,12 +353,12 @@ Provider 介面只輸出正規化資料，不外洩供應商的欄位名稱。�
 | DWM Thumbnail 不支援子視窗目的地 | `[文件]` |
 | `TaskbarCreated` 只送給 top-level window | `[文件]` |
 | 工作列結構與尺寸 | `[實測]` 只限 E1 |
-| 不用 DLL Injection 即可嵌入 | `[推論]`，依據第三方專案；BarLens 尚未測試 |
-| 自動隱藏、全螢幕時隨工作列隱藏 | `[推論]` |
+| 不用 DLL Injection 即可嵌入 | `[實測]` 只限 E1 |
+| 自動隱藏、全螢幕時隨工作列隱藏 | `[實測]` 只限 E1；全螢幕只用測試視窗驗證 |
 | UI thread 卡住對工作列的影響 | `[推論]`，程度未知 |
 | Native host 由瀏覽器以獨立程序啟動 | `[文件]` |
 | Browser Companion 的影音傳輸方式 | `[未驗證]` |
-| 工作列的 DPI Awareness Context | `[未驗證]` |
+| 工作列的 DPI Awareness Context | `[實測]` 只限 E1、96 DPI |
 | E1 以外的 Windows 11 版本 | `[未驗證]` |
 
 ## 參考專案
