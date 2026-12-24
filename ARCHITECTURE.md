@@ -198,7 +198,7 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
 - **採用做法：螢幕外的瀏覽器視窗。** BarLens 以獨立的使用者資料夾開啟一個 Edge 應用程式視窗，移到螢幕外，再用 DWM Thumbnail 顯示。使用者自己的瀏覽器與分頁可以關閉。`[實測]`（E1，2026-12-24，本機合成影片）：
   - 預設參數：頁面變成 `hidden`，影片停止更新，縮圖全黑。
   - 加上 `--disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows --disable-renderer-backgrounding`：頁面維持 `visible`，影片約 30 fps，縮圖持續更新。沒有逐一確認哪個參數是必要的，這些參數也可能隨 Edge 版本改變。
-  - 以 Brave 159.1.101.67、相同參數與全新設定檔播放一部 YouTube 公開影片（480×320、靜音、未登入）：約 40 秒內縮圖持續更新，沒有看到廣告。只測一部影片，不能推論所有影片都沒有廣告。9 個程序合計 private memory 約 709 MB，CPU 約單核心 8%；GPU 未量測。
+  - 以 Brave 159.1.101.67、相同參數與全新設定檔播放一部 YouTube 公開影片（480×320、靜音、未登入）：約 40 秒內縮圖持續更新，沒有看到廣告。只測一部影片；同日使用者播放另一次時出現廣告，因此使用 Brave 不保證沒有廣告。9 個程序合計 private memory 約 709 MB，CPU 約單核心 8%；GPU 未量測。
   - `--video <網址>` 以 UI Automation 尋找 class name 含 `html5-video-player` 的元素，只顯示播放器，再置中裁成縮圖比例。這是 YouTube 網頁的內部名稱，不是公開契約；其他網站需要另外處理。
   - 啟動、尋找播放器與關閉瀏覽器都在同一個工作執行緒進行，因為每一步都可能等待數秒，在 UI thread 執行會被監看程序誤判為卡住。30 秒內找不到播放器就關閉瀏覽器，避免留下看不到也關不掉的影片。
   - 瀏覽器啟動時會搶走鍵盤焦點，使用者的輸入會進到看不見的視窗；以 `SW_SHOWNOACTIVATE` 啟動無效 `[實測]`（E1，2026-12-24，Brave）。因此啟動前以 `LockSetForegroundWindow` 鎖定前景視窗，找到播放器後解除。使用者自行切換視窗時，Windows 會自動解除鎖定 `[文件]`（[LockSetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-locksetforegroundwindow)）。
