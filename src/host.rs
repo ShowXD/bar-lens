@@ -488,10 +488,24 @@ impl Application {
         self.controls.and_then(|controls| controls.volume)
     }
 
-    fn change_volume(&self, difference: i8) {
-        if let Some(volume) = self.volume() {
-            let volume = volume.saturating_add_signed(difference).min(100);
-            self.control_video(VideoCommand::SetVolume(volume));
+    fn change_volume(&mut self, difference: i8) {
+        if let Some(controls) = &mut self.controls
+            && let Some(volume) = &mut controls.volume
+        {
+            // Kept at once, so that the next change does not have to wait for the browser.
+            *volume = volume.saturating_add_signed(difference).min(100);
+            let command = VideoCommand::SetVolume(*volume);
+            self.control_video(command);
+        }
+    }
+
+    /// Follows a choice that leaves the menu open.
+    fn adjust(&mut self, choice: MenuChoice) {
+        match choice {
+            MenuChoice::Instrument(index) => self.show_instrument(&INSTRUMENTS[index]),
+            MenuChoice::Command(MenuCommand::VolumeUp) => self.change_volume(VOLUME_STEP),
+            MenuChoice::Command(MenuCommand::VolumeDown) => self.change_volume(-VOLUME_STEP),
+            _ => {}
         }
     }
 
@@ -516,33 +530,38 @@ impl Application {
             .iter()
             .map(|(source, title)| (title.clone(), Some(source) == self.previewed()))
             .collect();
+        let submenus = Submenus {
+            places: texts,
+            windows,
+            instruments: INSTRUMENTS
+                .iter()
+                .map(|instrument| (instrument.name.into(), instrument == self.instrument))
+                .collect(),
+        };
         let choice = tray::show_menu(
             self.controller,
             has_video,
             self.is_following,
             self.controls,
-            &Submenus {
-                places: texts,
-                windows,
-                instruments: INSTRUMENTS
-                    .iter()
-                    .map(|instrument| (instrument.name.into(), instrument == self.instrument))
-                    .collect(),
-            },
+            &submenus,
             self.previewed().is_some(),
+            &mut |choice| self.adjust(choice),
         )
         .unwrap_or_else(|error| {
             eprintln!("cannot show the menu: {error}");
             None
         });
         let command = match choice {
+            Some(
+                choice @ (MenuChoice::Instrument(_)
+                | MenuChoice::Command(MenuCommand::VolumeUp | MenuCommand::VolumeDown)),
+            ) => {
+                self.adjust(choice);
+                None
+            }
             Some(MenuChoice::Command(command)) => Some(command),
             Some(MenuChoice::Place(index)) => {
                 self.place_video(places.swap_remove(index).0);
-                None
-            }
-            Some(MenuChoice::Instrument(index)) => {
-                self.show_instrument(&INSTRUMENTS[index]);
                 None
             }
             Some(MenuChoice::Window(index)) => {
@@ -559,12 +578,10 @@ impl Application {
             Some(MenuCommand::Follow) => self.play_video(VideoChoice::Follow),
             Some(MenuCommand::TogglePlaying) => self.control_video(VideoCommand::TogglePlaying),
             Some(MenuCommand::ToggleMute) => self.control_video(VideoCommand::ToggleMute),
-            Some(MenuCommand::VolumeUp) => self.change_volume(VOLUME_STEP),
-            Some(MenuCommand::VolumeDown) => self.change_volume(-VOLUME_STEP),
             Some(MenuCommand::CloseVideo) => self.close_video(),
             Some(MenuCommand::SetUpBrowser) => self.play_video(VideoChoice::SetUp),
             Some(MenuCommand::Quit) => return true,
-            None => {}
+            Some(MenuCommand::VolumeUp | MenuCommand::VolumeDown) | None => {}
         }
         // Catch up with the messages that were lost while the menu was open.
         self.remeasure();

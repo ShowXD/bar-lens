@@ -1,20 +1,28 @@
 //! The notification area icon with its menu, and the clipboard text the menu refers to.
 
-use windows::Win32::Foundation::{HGLOBAL, HWND, POINT};
-use windows::Win32::Graphics::Gdi::BITMAPINFOHEADER;
+use std::cell::Cell;
+use std::ptr::null_mut;
+
+use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, InvalidateRect};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
 };
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFY_ICON_MESSAGE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    HICON, HMENU, LR_DEFAULTCOLOR, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    AppendMenuW, CallNextHookEx, CheckMenuItem, CreateIconFromResourceEx, CreatePopupMenu,
+    DestroyIcon, DestroyMenu, FindWindowExW, GetCursorPos, GetMenuItemCount, GetMenuItemID,
+    GetMenuState, HHOOK, HICON, HMENU, LR_DEFAULTCOLOR, MF_BYCOMMAND, MF_BYPOSITION, MF_CHECKED,
+    MF_GRAYED, MF_HILITE, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGF_MENU,
+    MenuItemFromPoint, SetForegroundWindow, SetWindowsHookExW, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, UnhookWindowsHookEx, WH_MSGFILTER, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 
@@ -54,6 +62,7 @@ pub enum MenuChoice {
 const FIRST_PLACE: usize = 100;
 const FIRST_INSTRUMENT: usize = 200;
 const FIRST_WINDOW: usize = 1000;
+const RETURN_KEY: usize = 0x0d;
 
 /// A text and whether it is the current choice.
 pub type MenuItem = (String, bool);
@@ -202,7 +211,7 @@ fn append_submenu(
     items: &[MenuItem],
     first: usize,
     group_size: usize,
-) -> Result<()> {
+) -> Result<HMENU> {
     // SAFETY: The strings are static or outlive the calls, which copy them.
     unsafe {
         let submenu = Menu(CreatePopupMenu()?);
@@ -220,9 +229,158 @@ fn append_submenu(
         };
         AppendMenuW(menu.0, MF_POPUP | state, submenu.0.0 as usize, text)?;
         // The menu now owns the submenu and destroys it.
+        let handle = submenu.0;
         std::mem::forget(submenu);
+        Ok(handle)
     }
-    Ok(())
+}
+
+/// What the item with this identifier adjusts, for items that leave the menu open.
+fn adjustment(identifier: usize) -> Option<MenuChoice> {
+    const VOLUME_UP: usize = MenuCommand::VolumeUp as usize;
+    const VOLUME_DOWN: usize = MenuCommand::VolumeDown as usize;
+    match identifier {
+        VOLUME_UP => Some(MenuChoice::Command(MenuCommand::VolumeUp)),
+        VOLUME_DOWN => Some(MenuChoice::Command(MenuCommand::VolumeDown)),
+        FIRST_INSTRUMENT..FIRST_WINDOW => {
+            Some(MenuChoice::Instrument(identifier - FIRST_INSTRUMENT))
+        }
+        _ => None,
+    }
+}
+
+/// The menu on the screen. Windows closes a menu with every choice, so choices that should leave
+/// it open are taken out of the menu's own message loop.
+struct OpenMenu<'a> {
+    main: HMENU,
+    instruments: HMENU,
+    adjust: &'a mut dyn FnMut(MenuChoice),
+    /// Whether the menu does not know that a mouse button is down.
+    has_hidden_press: bool,
+}
+
+impl OpenMenu<'_> {
+    /// Returns whether the menu must not see `message`.
+    fn handle(&mut self, message: &MSG) -> bool {
+        // A menu that sees only one half of a click does not close any more.
+        if matches!(message.message, WM_LBUTTONUP | WM_RBUTTONUP) {
+            return std::mem::take(&mut self.has_hidden_press);
+        }
+        let is_press = matches!(
+            message.message,
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK
+        );
+        // Submenus can cover a part of the main menu.
+        let menus = [self.instruments, self.main];
+        // SAFETY: Both menus exist while they are on the screen.
+        let chosen = menus.into_iter().find_map(|menu| unsafe {
+            let index = match message.message {
+                _ if is_press => u32::try_from(MenuItemFromPoint(None, menu, message.pt)).ok(),
+                WM_KEYDOWN if message.wParam.0 == RETURN_KEY => (0..GetMenuItemCount(Some(menu))
+                    as u32)
+                    .find(|index| GetMenuState(menu, *index, MF_BYPOSITION) & MF_HILITE.0 != 0),
+                _ => None,
+            }?;
+            Some((menu, index))
+        });
+        let Some((menu, index)) = chosen else {
+            return false;
+        };
+        // SAFETY: As above.
+        let (identifier, state) = unsafe {
+            (
+                GetMenuItemID(menu, index as i32),
+                GetMenuState(menu, index, MF_BYPOSITION),
+            )
+        };
+        if state & MF_GRAYED.0 != 0 {
+            return false;
+        }
+        let Some(choice) = adjustment(identifier as usize) else {
+            return false;
+        };
+        if matches!(choice, MenuChoice::Instrument(_)) {
+            self.check_instrument(identifier);
+        }
+        (self.adjust)(choice);
+        self.has_hidden_press = is_press;
+        true
+    }
+
+    fn check_instrument(&self, identifier: u32) {
+        // SAFETY: The menu exists while it is on the screen. Only its windows are repainted.
+        unsafe {
+            for index in 0..GetMenuItemCount(Some(self.instruments)) {
+                let item = GetMenuItemID(self.instruments, index);
+                let state = if item == identifier {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
+                CheckMenuItem(self.instruments, item, (MF_BYCOMMAND | state).0);
+            }
+            let mut window = None;
+            while let Ok(next) = FindWindowExW(None, window, w!("#32768"), None) {
+                let _ = InvalidateRect(Some(next), None, true);
+                window = Some(next);
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// Null unless `MenuFilter` exists.
+    static OPEN_MENU: Cell<*mut OpenMenu<'static>> = const { Cell::new(null_mut()) };
+}
+
+/// Lets `OpenMenu` see the messages of this thread's menu.
+struct MenuFilter(HHOOK);
+
+impl MenuFilter {
+    /// # Safety
+    ///
+    /// `menu` has to outlive the filter and must not be used otherwise meanwhile.
+    unsafe fn new(menu: *mut OpenMenu) -> Result<Self> {
+        // SAFETY: The hook is limited to this thread and removed on drop.
+        let hook = unsafe {
+            SetWindowsHookExW(
+                WH_MSGFILTER,
+                Some(filter_message),
+                None,
+                GetCurrentThreadId(),
+            )?
+        };
+        OPEN_MENU.set(menu.cast());
+        Ok(Self(hook))
+    }
+}
+
+impl Drop for MenuFilter {
+    fn drop(&mut self) {
+        OPEN_MENU.set(null_mut());
+        // SAFETY: The hook is removed once.
+        if let Err(error) = unsafe { UnhookWindowsHookEx(self.0) } {
+            eprintln!("cannot stop watching the menu: {error}");
+        }
+    }
+}
+
+unsafe extern "system" fn filter_message(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == MSGF_MENU as i32 {
+        // Taken out for the call, so that a nested one cannot use it too.
+        let menu = OPEN_MENU.replace(null_mut());
+        // SAFETY: `MenuFilter` guarantees that a menu that is not null is valid. Windows passes a
+        // valid message with this code.
+        if let Some(open) = unsafe { menu.as_mut() } {
+            let is_handled = open.handle(unsafe { &*(lparam.0 as *const MSG) });
+            OPEN_MENU.set(menu);
+            if is_handled {
+                return LRESULT(1);
+            }
+        }
+    }
+    // SAFETY: Forwards the unmodified arguments received from the system.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 /// The choices of the submenus.
@@ -234,6 +392,7 @@ pub struct Submenus {
 
 /// Shows the menu at the pointer and waits for the choice. Windows keeps dispatching messages to
 /// window procedures meanwhile, but messages meant for the caller's message loop get lost.
+/// `adjust` gets the choices that leave the menu open.
 pub fn show_menu(
     window: HWND,
     has_video: bool,
@@ -241,6 +400,7 @@ pub fn show_menu(
     controls: Option<VideoControls>,
     submenus: &Submenus,
     is_previewing: bool,
+    adjust: &mut dyn FnMut(MenuChoice),
 ) -> Result<Option<MenuChoice>> {
     let following = if is_following { MF_CHECKED } else { MF_STRING };
     let closing = if has_video || is_previewing {
@@ -310,6 +470,7 @@ pub fn show_menu(
     // SAFETY: The strings are static, `menu` outlives the calls and `window` belongs to this thread.
     let choice = unsafe {
         let menu = Menu(CreatePopupMenu()?);
+        let mut instruments = HMENU::default();
         for (command, flags, text) in entries {
             if matches!(
                 command,
@@ -326,7 +487,7 @@ pub fn show_menu(
                     usize::MAX,
                 )?;
                 append_submenu(&menu, w!("顯示位置(&L)"), &submenus.places, FIRST_PLACE, 2)?;
-                append_submenu(
+                instruments = append_submenu(
                     &menu,
                     w!("走勢圖商品(&Q)"),
                     &submenus.instruments,
@@ -340,6 +501,13 @@ pub fn show_menu(
         GetCursorPos(&mut pointer)?;
         // Otherwise a click elsewhere would not close the menu.
         let _ = SetForegroundWindow(window);
+        let mut open = OpenMenu {
+            main: menu.0,
+            instruments,
+            adjust,
+            has_hidden_press: false,
+        };
+        let _filter = MenuFilter::new(&mut open)?;
         TrackPopupMenu(
             menu.0,
             TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
@@ -353,8 +521,9 @@ pub fn show_menu(
     if let Some(index) = (choice.0 as usize).checked_sub(FIRST_WINDOW) {
         return Ok(Some(MenuChoice::Window(index)));
     }
-    if let Some(index) = (choice.0 as usize).checked_sub(FIRST_INSTRUMENT) {
-        return Ok(Some(MenuChoice::Instrument(index)));
+    // Chosen with the letter of the item, or by dragging the mouse to it.
+    if let Some(choice) = adjustment(choice.0 as usize) {
+        return Ok(Some(choice));
     }
     if let Some(place) = (choice.0 as usize).checked_sub(FIRST_PLACE) {
         return Ok(Some(MenuChoice::Place(place)));

@@ -191,24 +191,6 @@ fn lines(session: &Session, quotes: &Quotes) -> Vec<Line> {
     lines
 }
 
-/// Which parts fit next to the chart.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Density {
-    Full,
-    WithoutPrice,
-    ChangeOnly,
-}
-
-impl Density {
-    pub fn of(width_dip: i32) -> Self {
-        match width_dip {
-            200.. => Self::Full,
-            140..200 => Self::WithoutPrice,
-            _ => Self::ChangeOnly,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,13 +343,5 @@ mod tests {
         assert_eq!(look(&quotes), (false, Some(Icon::Warning)));
         quotes.freshness = MarketDataFreshness::Missing;
         assert_eq!(card(MarketSessionStatus::Open, &quotes).price, None);
-    }
-
-    #[test]
-    fn leaves_out_what_does_not_fit() {
-        assert_eq!(Density::of(200), Density::Full);
-        assert_eq!(Density::of(199), Density::WithoutPrice);
-        assert_eq!(Density::of(140), Density::WithoutPrice);
-        assert_eq!(Density::of(139), Density::ChangeOnly);
     }
 }

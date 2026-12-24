@@ -23,11 +23,13 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 use windows::core::{PCWSTR, Result, w};
 
-use crate::chart::{Card, Density, Icon, Point, Trend};
+use crate::chart::{Card, Icon, Point, Trend};
 
 const TEXT_FONT: PCWSTR = w!("Segoe UI Variable");
 const ICON_FONT: PCWSTR = w!("Segoe Fluent Icons");
 const STALE_OPACITY: f32 = 0.45;
+/// Keeps the chart readable on top of the texts.
+const TEXT_OPACITY: f32 = 0.6;
 
 /// As 0xRRGGBB.
 struct Colors {
@@ -214,14 +216,12 @@ impl Renderer {
         };
         let colors = if appearance.is_light { &LIGHT } else { &DARK };
         let neutral = brush(colors.neutral, 1.0)?;
-        let trend_brush = |trend| {
-            let color = match trend {
-                Trend::Up => colors.up,
-                Trend::Down => colors.down,
-                Trend::Neutral => colors.neutral,
-            };
-            brush(color, opacity)
+        let color_of = |trend| match trend {
+            Trend::Up => colors.up,
+            Trend::Down => colors.down,
+            Trend::Neutral => colors.neutral,
         };
+        let trend_brush = |trend| brush(color_of(trend), opacity);
         let (up, down, flat) = (
             trend_brush(Trend::Up)?,
             trend_brush(Trend::Down)?,
@@ -233,43 +233,30 @@ impl Renderer {
             Trend::Neutral => &flat,
         };
 
-        // Rounded, because areas are whole pixels.
-        let density = Density::of(width.round() as i32);
-        let name = (card.name, 11.0, &neutral);
-        let price = (
-            card.price.as_deref().unwrap_or("—"),
-            13.0,
-            brush_of(card.trend),
-        );
-        let change = (
-            match &card.change {
-                Some(change) => change,
-                // The full layout shows this in place of the price.
-                None if card.price.is_none() && density != Density::Full => "—",
-                None => "",
-            },
-            11.0,
-            brush_of(card.trend),
-        );
-        let note = card.note.as_deref().unwrap_or_default();
-        let (column_width, texts) = match density {
-            Density::Full => (84.0, vec![name, price, change]),
-            Density::WithoutPrice => (60.0, vec![name, change]),
-            Density::ChangeOnly => (52.0, vec![change, (note, 9.0, &neutral)]),
-        };
-        let texts: Vec<_> = texts
-            .into_iter()
-            .filter(|(text, ..)| !text.is_empty())
-            .collect();
+        // The chart is drawn on top of the texts.
+        let is_known = card.price.is_some();
         let line_height = 14.0;
-        let mut top = (height - line_height * texts.len() as f32) / 2.0;
-        for (text, size, brush) in texts {
+        let mut top = (height - line_height * if is_known { 3.0 } else { 2.0 }) / 2.0;
+        for (text, size, color) in [
+            (card.name, 11.0, colors.neutral),
+            (
+                card.price.as_deref().unwrap_or("—"),
+                13.0,
+                color_of(card.trend),
+            ),
+            (
+                card.change.as_deref().unwrap_or_default(),
+                11.0,
+                color_of(card.trend),
+            ),
+        ] {
             let area = D2D_RECT_F {
-                left: 4.0,
+                left: 2.0,
                 top,
-                right: column_width,
+                right: width,
                 bottom: top + line_height,
             };
+            let brush = brush(color, TEXT_OPACITY * opacity)?;
             self.draw_text(
                 target,
                 text,
@@ -277,33 +264,22 @@ impl Renderer {
                 size,
                 area,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
-                brush,
+                &brush,
             )?;
             top += line_height;
         }
 
         let chart = D2D_RECT_F {
-            left: column_width + 4.0,
-            top: 13.0,
+            left: 2.0,
+            top: 4.0,
             right: width - 2.0,
-            bottom: height - 5.0,
+            bottom: height - 4.0,
         };
         let mut banner = D2D_RECT_F {
             top: 1.0,
-            bottom: chart.top - 1.0,
+            bottom: 12.0,
             ..chart
         };
-        if card.is_mock {
-            self.draw_text(
-                target,
-                "MOCK",
-                TEXT_FONT,
-                8.0,
-                banner,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                &neutral,
-            )?;
-        }
         if let Some(icon) = card.icon {
             let glyph = match icon {
                 Icon::Disconnected => "\u{F384}",
@@ -320,13 +296,29 @@ impl Renderer {
             )?;
             banner.right -= 13.0;
         }
-        if density != Density::ChangeOnly {
+        if card.is_mock {
+            self.draw_text(
+                target,
+                "MOCK",
+                TEXT_FONT,
+                8.0,
+                banner,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                &neutral,
+            )?;
+        }
+        if let Some(note) = &card.note {
+            let area = D2D_RECT_F {
+                top: height - 12.0,
+                bottom: height - 1.0,
+                ..chart
+            };
             self.draw_text(
                 target,
                 note,
                 TEXT_FONT,
                 8.0,
-                banner,
+                area,
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
                 &neutral,
             )?;
@@ -499,15 +491,15 @@ mod tests {
     fn draws_every_state() {
         let renderer = Renderer::new().unwrap();
         let (columns, rows) = (6, 6);
-        let (cell_width, cell_height) = (320, 76);
+        let (cell_width, cell_height) = (200, 76);
         let mut gallery = vec![[0u8; 4]; (columns * cell_width * rows * cell_height) as usize];
         let styles = [
-            (false, 200, 96),
-            (true, 200, 96),
-            (false, 150, 96),
-            (false, 100, 96),
-            (false, 200, 144),
-            (true, 200, 144),
+            (false, 120, 96),
+            (true, 120, 96),
+            (false, 96, 96),
+            (true, 96, 96),
+            (false, 120, 144),
+            (true, 120, 144),
         ];
         for (column, (is_light, width_dip, dpi)) in styles.into_iter().enumerate() {
             for (row, card) in cards().iter().enumerate() {
