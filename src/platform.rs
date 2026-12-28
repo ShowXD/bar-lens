@@ -1,14 +1,25 @@
-use windows::Win32::Foundation::{ERROR_SUCCESS, HWND};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_SUCCESS, HANDLE, HWND, WAIT_ABANDONED, WAIT_OBJECT_0,
+};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW, RegSetKeyValueW,
 };
+use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
 use windows::Win32::UI::HiDpi::{
     AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_SYSTEM_AWARE,
     DPI_AWARENESS_CONTEXT_UNAWARE, DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED, GetDpiForWindow,
     GetThreadDpiAwarenessContext, GetWindowDpiAwarenessContext,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+};
 use windows::core::{HSTRING, PCWSTR, Result, w};
+
+/// `Local` limits it to the session of the user.
+const INSTANCE_NAME: PCWSTR = w!(r"Local\BarLensInstance");
+/// An instance that is ending may still wait for the browser.
+const INSTANCE_TIMEOUT_MILLISECONDS: u32 = 3000;
 
 const SETTINGS_KEY: PCWSTR = w!(r"Software\BarLens");
 /// In UTF-16 units. Longer settings are treated as missing.
@@ -107,4 +118,41 @@ pub fn write_setting(name: &str, text: &str) -> Result<()> {
         )
     }
     .ok()
+}
+
+/// Belongs to the only instance of BarLens. Windows releases it when the process ends in any way.
+pub struct Instance(HANDLE);
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // SAFETY: The handle is owned and closed once.
+        if let Err(error) = unsafe { CloseHandle(self.0) } {
+            eprintln!("cannot close the instance handle: {error}");
+        }
+    }
+}
+
+/// `None` when another instance is running.
+pub fn claim_instance() -> Result<Option<Instance>> {
+    // SAFETY: The name is static, and `Instance` owns the handle.
+    let (instance, outcome) = unsafe {
+        let instance = Instance(CreateMutexW(None, false, INSTANCE_NAME)?);
+        let outcome = WaitForSingleObject(instance.0, INSTANCE_TIMEOUT_MILLISECONDS);
+        (instance, outcome)
+    };
+    // Abandoned means that the other instance was terminated.
+    Ok(matches!(outcome, WAIT_OBJECT_0 | WAIT_ABANDONED).then_some(instance))
+}
+
+/// Waits until the user closes the message.
+pub fn show_message(text: &str) {
+    // SAFETY: The strings outlive the call.
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(text),
+            w!("BarLens"),
+            MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+        )
+    };
 }
