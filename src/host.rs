@@ -1,4 +1,4 @@
-use std::sync::mpsc::TryRecvError;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -18,6 +18,7 @@ use windows::core::{Error, PCWSTR, Result, w};
 use crate::autostart;
 use crate::chart::Card;
 use crate::control_bar::Control;
+use crate::follow::{self, TabId};
 use crate::fugle::Fugle;
 use crate::holidays;
 use crate::layout::Rect;
@@ -54,9 +55,13 @@ const TRAY_ICON_USED: u32 = WM_APP + 5;
 const HOLIDAYS_CHANGED: u32 = WM_APP + 6;
 const QUOTES_CHANGED: u32 = WM_APP + 7;
 const AUTOSTART_FAILED: u32 = WM_APP + 8;
+const TABS_LISTED: u32 = WM_APP + 9;
 
 const INSTRUMENT_SETTING: &str = "Instrument";
 const HOVER_TIMER: usize = 3;
+const MENU_TIMER: usize = 4;
+/// A hung browser must not keep the menu from opening.
+const MENU_DELAY_MILLISECONDS: u32 = 500;
 const HOVER_INTERVAL_MILLISECONDS: u32 = 200;
 const CHART_TIMER: usize = 2;
 const CHART_INTERVAL_MILLISECONDS: u32 = 10_000;
@@ -245,7 +250,10 @@ struct Application {
     chart_place: Option<Place>,
     video_place: Place,
     video_area: Option<Rect>,
-    is_following: bool,
+    /// The tab that the video follows.
+    followed: Option<TabId>,
+    /// Where the tabs for the requested menu arrive.
+    tabs: Option<Receiver<Vec<(TabId, String)>>>,
     /// `None` until the video plays.
     controls: Option<VideoControls>,
 }
@@ -456,7 +464,7 @@ impl Application {
                         overlay.set_controls(controls);
                     }
                 }
-                Ok(VideoEvent::FollowingEnded) => self.is_following = false,
+                Ok(VideoEvent::FollowingEnded) => self.followed = None,
                 Ok(VideoEvent::Player(source)) => {
                     let shown = match &mut self.overlay {
                         Some(overlay) => overlay.set_video(source),
@@ -484,7 +492,7 @@ impl Application {
                     if self.previewed().is_none() {
                         self.overlay = None;
                     }
-                    self.is_following = false;
+                    self.followed = None;
                     self.controls = None;
                     self.remeasure();
                     break;
@@ -502,7 +510,10 @@ impl Application {
     /// Replaces the current video.
     fn play_video(&mut self, choice: VideoChoice) {
         self.overlay = None;
-        self.is_following = matches!(choice, VideoChoice::Follow);
+        self.followed = match &choice {
+            VideoChoice::Follow(tab) => Some(tab.clone()),
+            _ => None,
+        };
         self.controls = None;
         let mut previous = self.video.take();
         if let Some(video) = &mut previous {
@@ -668,8 +679,49 @@ impl Application {
             .show_error("無法變更自動啟動", "請稍後從選單再試一次。");
     }
 
+    /// Opens the menu once the tabs of the browsers are known. Asking for them can block.
+    fn request_menu(&mut self) {
+        let (sender, tabs) = channel();
+        self.tabs = Some(tabs);
+        let controller = self.controller.0 as isize;
+        std::thread::spawn(move || {
+            let tabs = follow::youtube_tabs().unwrap_or_else(|error| {
+                eprintln!("cannot list the tabs: {error}");
+                Vec::new()
+            });
+            // Fails when the menu did not wait any longer.
+            let _ = sender.send(tabs);
+            post(HWND(controller as _), TABS_LISTED);
+        });
+        // SAFETY: The controller window belongs to this thread and there is no callback.
+        if unsafe {
+            SetTimer(
+                Some(self.controller),
+                MENU_TIMER,
+                MENU_DELAY_MILLISECONDS,
+                None,
+            )
+        } == 0
+        {
+            eprintln!(
+                "cannot limit the wait for the tabs: {}",
+                Error::from_thread()
+            );
+        }
+    }
+
+    /// The tabs for the requested menu, or `None` when it should not open now.
+    fn take_tabs(&mut self, is_late: bool) -> Option<Vec<(TabId, String)>> {
+        let listed = self.tabs.as_ref()?.try_recv().ok();
+        let tabs = listed.or_else(|| is_late.then(Vec::new))?;
+        self.tabs = None;
+        // SAFETY: As in `request_menu`. The timer may have ended already.
+        let _ = unsafe { KillTimer(Some(self.controller), MENU_TIMER) };
+        Some(tabs)
+    }
+
     /// Returns whether the user wants to quit.
-    fn open_menu(&mut self) -> bool {
+    fn open_menu(&mut self, mut tabs: Vec<(TabId, String)>) -> bool {
         let has_video = self
             .video
             .as_ref()
@@ -707,6 +759,15 @@ impl Application {
         let submenus = Submenus {
             video_places,
             chart_places,
+            tabs: tabs
+                .iter()
+                .map(|(tab, title)| {
+                    (
+                        preview::menu_text(title),
+                        Some(tab) == self.followed.as_ref(),
+                    )
+                })
+                .collect(),
             windows,
             instruments: instruments
                 .iter()
@@ -716,7 +777,6 @@ impl Application {
         let choice = tray::show_menu(
             self.controller,
             has_video,
-            self.is_following,
             self.controls,
             &submenus,
             self.previewed().is_some(),
@@ -732,6 +792,13 @@ impl Application {
         });
         let command = match choice {
             Some(MenuChoice::Command(command)) => Some(command),
+            Some(MenuChoice::Tab(index)) => {
+                let tab = tabs.swap_remove(index).0;
+                if self.followed.as_ref() != Some(&tab) {
+                    self.play_video(VideoChoice::Follow(tab));
+                }
+                None
+            }
             Some(MenuChoice::Window(index)) => {
                 self.preview_window(sources.swap_remove(index).0);
                 None
@@ -745,9 +812,6 @@ impl Application {
         match command {
             Some(MenuCommand::PlayClipboard) => self.play_video(VideoChoice::Clipboard),
             Some(MenuCommand::TakeOver) => self.play_video(VideoChoice::TakeOver),
-            // A followed video has no sound, so it is of no use on its own.
-            Some(MenuCommand::Follow) if self.is_following => self.close_video(),
-            Some(MenuCommand::Follow) => self.play_video(VideoChoice::Follow),
             Some(MenuCommand::TogglePlaying) => self.control_video(VideoCommand::TogglePlaying),
             Some(MenuCommand::ToggleMute) => self.control_video(VideoCommand::ToggleMute),
             Some(MenuCommand::CloseVideo) => self.close_video(),
@@ -782,7 +846,7 @@ impl Application {
             video.stop();
         }
         self.overlay = None;
-        self.is_following = false;
+        self.followed = None;
         self.controls = None;
     }
 }
@@ -910,7 +974,8 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
         chart_place: Place::load_chart(),
         video_place: Place::load_video(),
         video_area: None,
-        is_following: false,
+        followed: None,
+        tabs: None,
         controls: None,
     };
     application.remeasure();
@@ -945,7 +1010,18 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
                 application.remeasure();
             }
             OPEN_MENU if message.hwnd == controller.0 => {
-                if application.open_menu() {
+                application.request_menu();
+            }
+            TABS_LISTED if message.hwnd == controller.0 => {
+                if let Some(tabs) = application.take_tabs(false)
+                    && application.open_menu(tabs)
+                {
+                    break Ok(());
+                }
+            }
+            WM_TIMER if message.hwnd == controller.0 && message.wParam.0 == MENU_TIMER => {
+                let tabs = application.take_tabs(true);
+                if tabs.is_some_and(|tabs| application.open_menu(tabs)) {
                     break Ok(());
                 }
             }

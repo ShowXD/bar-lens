@@ -47,6 +47,21 @@ pub fn video_id(address: &str) -> Option<&str> {
     is_valid.then_some(id)
 }
 
+/// The title of the video in the title of a page, a window or a tab. `None` for other pages.
+pub fn video_title(title: &str) -> Option<&str> {
+    let (title, _) = title.rsplit_once(" - YouTube")?;
+    // The number of notifications comes first.
+    let title = match title
+        .strip_prefix('(')
+        .and_then(|rest| rest.split_once(") "))
+    {
+        Some((count, rest)) if count.trim_end_matches('+').parse::<u32>().is_ok() => rest,
+        _ => title,
+    };
+    let title = title.trim();
+    (!title.is_empty()).then_some(title)
+}
+
 pub fn link_at(video: &str, position: f64) -> String {
     let seconds = position.max(0.0) as u64;
     // A live stream would start at its beginning instead of now.
@@ -59,6 +74,21 @@ pub fn link_at(video: &str, position: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_title_of_the_video() {
+        assert_eq!(video_title("News - YouTube"), Some("News"));
+        assert_eq!(video_title("(3) News - YouTube"), Some("News"));
+        assert_eq!(video_title("(99+) News - YouTube"), Some("News"));
+        // What a browser adds to the name of a tab.
+        assert_eq!(
+            video_title("(live) A - B - YouTube - 120 MB"),
+            Some("(live) A - B")
+        );
+        assert_eq!(video_title("YouTube"), None);
+        assert_eq!(video_title("(3) YouTube"), None);
+        assert_eq!(video_title("News"), None);
+    }
 
     #[test]
     fn accepts_youtube_links() {

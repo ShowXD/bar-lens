@@ -144,7 +144,7 @@ fn describe(window: HWND) -> Option<(WindowSource, String)> {
 }
 
 /// Shortens the title and keeps the menu from giving `&` and tabs a meaning.
-fn menu_text(title: &str) -> String {
+pub fn menu_text(title: &str) -> String {
     let mut text: String = title.chars().take(MAXIMUM_TITLE_LENGTH).collect();
     if text.len() < title.len() {
         text.push('…');

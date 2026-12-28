@@ -40,7 +40,6 @@ const MAXIMUM_TEXT_LENGTH: usize = 4096;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuCommand {
     TakeOver = 1,
-    Follow,
     PlayClipboard,
     TogglePlaying,
     ToggleMute,
@@ -59,6 +58,8 @@ pub enum MenuChoice {
     /// The index into the places given to `show_menu`.
     VideoPlace(usize),
     ChartPlace(usize),
+    /// The index into the tabs given to `show_menu`.
+    Tab(usize),
     /// The index into the windows given to `show_menu`.
     Window(usize),
     /// The index into the instruments given to `show_menu`.
@@ -76,6 +77,7 @@ pub enum MenuEvent {
 const FIRST_VIDEO_PLACE: usize = 100;
 const FIRST_CHART_PLACE: usize = 200;
 const FIRST_INSTRUMENT: usize = 300;
+const FIRST_TAB: usize = 600;
 const FIRST_WINDOW: usize = 1000;
 const RETURN_KEY: usize = 0x0d;
 
@@ -291,9 +293,7 @@ fn adjustment(identifier: usize) -> Option<MenuChoice> {
         FIRST_CHART_PLACE..FIRST_INSTRUMENT => {
             Some(MenuChoice::ChartPlace(identifier - FIRST_CHART_PLACE))
         }
-        FIRST_INSTRUMENT..FIRST_WINDOW => {
-            Some(MenuChoice::Instrument(identifier - FIRST_INSTRUMENT))
-        }
+        FIRST_INSTRUMENT..FIRST_TAB => Some(MenuChoice::Instrument(identifier - FIRST_INSTRUMENT)),
         _ => None,
     }
 }
@@ -470,6 +470,8 @@ pub struct Submenus {
     pub video_places: Vec<MenuItem>,
     /// The last one hides the chart.
     pub chart_places: Vec<MenuItem>,
+    /// The YouTube tabs of the browsers.
+    pub tabs: Vec<MenuItem>,
     pub windows: Vec<MenuItem>,
     pub instruments: Vec<MenuItem>,
 }
@@ -480,7 +482,6 @@ pub struct Submenus {
 pub fn show_menu(
     window: HWND,
     has_video: bool,
-    is_following: bool,
     controls: Option<VideoControls>,
     submenus: &Submenus,
     is_previewing: bool,
@@ -515,13 +516,9 @@ pub fn show_menu(
         '\u{E768}',
         w!("播放瀏覽器目前的影片(&B)"),
     )?;
-    builder.switch(
-        &video,
-        MenuCommand::Follow,
-        is_following,
-        '\u{E895}',
-        w!("跟隨瀏覽器播放(&F)"),
-    )?;
+    let tabs = MenuBuilder::menu()?;
+    MenuBuilder::choices(&tabs, &submenus.tabs, FIRST_TAB, usize::MAX)?;
+    builder.submenu(&video, tabs, '\u{E895}', w!("跟隨瀏覽器分頁(&F)"))?;
     builder.command(
         &video,
         MenuCommand::PlayClipboard,
@@ -639,6 +636,9 @@ pub fn show_menu(
     // Chosen with the letter of the item, or by dragging the mouse to it.
     if let Some(choice) = adjustment(choice.0 as usize) {
         return Ok(Some(choice));
+    }
+    if let Some(index) = (choice.0 as usize).checked_sub(FIRST_TAB) {
+        return Ok(Some(MenuChoice::Tab(index)));
     }
     let mut commands = builder.commands.into_iter();
     let chosen = commands.find(|command| *command as i32 == choice.0);
