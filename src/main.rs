@@ -7,6 +7,7 @@ mod control_bar;
 mod dwm_probe;
 mod follow;
 mod fugle;
+mod glyph;
 mod holidays;
 mod host;
 mod http;

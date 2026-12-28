@@ -7,12 +7,15 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, DLGTEMPLATE, DS_CENTER, DS_MODALFRAME, DS_SETFONT, DialogBoxIndirectParamW,
-    ES_AUTOHSCROLL, ES_PASSWORD, EndDialog, GetDlgItemTextW, GetWindowLongPtrW, IDCANCEL, IDOK,
-    MB_ICONWARNING, MB_OK, MessageBoxW, SetDlgItemTextW, SetForegroundWindow, SetWindowLongPtrW,
-    WINDOW_LONG_PTR_INDEX, WM_COMMAND, WM_INITDIALOG, WS_BORDER, WS_CAPTION, WS_CHILD, WS_DISABLED,
+    ES_AUTOHSCROLL, ES_PASSWORD, EndDialog, GetDlgItemTextW, GetWindowLongPtrW, ICON_BIG,
+    ICON_SMALL, IDCANCEL, IDOK, MB_ICONWARNING, MB_OK, MessageBoxW, SM_CXICON, SM_CXSMICON,
+    SendMessageW, SetDlgItemTextW, SetForegroundWindow, SetWindowLongPtrW, WINDOW_LONG_PTR_INDEX,
+    WM_COMMAND, WM_INITDIALOG, WM_SETICON, WS_BORDER, WS_CAPTION, WS_CHILD, WS_DISABLED,
     WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{Error, HSTRING};
+
+use crate::platform::AppIcon;
 
 const EDIT_ID: i32 = 100;
 const REMOVE_ID: i32 = 101;
@@ -30,6 +33,13 @@ pub struct Form {
     pub submit: fn(Option<&str>) -> Result<(), String>,
 }
 
+/// What the procedure of the dialog needs.
+struct Dialog {
+    form: Form,
+    /// With what `WM_SETICON` calls them. The window does not own its icons.
+    icons: Vec<(u32, AppIcon)>,
+}
+
 /// Shows the form on a thread of its own, and calls `on_change` there after a change. Does nothing
 /// while `is_open` says that the window is already there.
 pub fn show(
@@ -43,14 +53,25 @@ pub fn show(
     thread::spawn(move || {
         let form = form();
         let template = Template::new(&form);
-        // SAFETY: The template is complete and aligned. It and the form outlive the call.
+        let icons = [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)];
+        let icons = icons.into_iter().filter_map(|(kind, metric)| {
+            let icon = AppIcon::load(metric);
+            icon.inspect_err(|error| eprintln!("cannot load the window icon: {error}"))
+                .ok()
+                .map(|icon| (kind, icon))
+        });
+        let dialog = Dialog {
+            icons: icons.collect(),
+            form,
+        };
+        // SAFETY: The template is complete and aligned. It and `dialog` outlive the call.
         let result = unsafe {
             DialogBoxIndirectParamW(
                 GetModuleHandleW(None).ok().map(Into::into),
                 template.0.as_ptr().cast::<DLGTEMPLATE>(),
                 None,
                 Some(dialog_procedure),
-                LPARAM(&raw const form as isize),
+                LPARAM(&raw const dialog as isize),
             )
         };
         if result == -1 {
@@ -143,13 +164,22 @@ unsafe extern "system" fn dialog_procedure(
     lparam: LPARAM,
 ) -> isize {
     // `DWLP_USER`, which the bindings lack: behind the result and the procedure of the dialog.
-    const FORM: WINDOW_LONG_PTR_INDEX = WINDOW_LONG_PTR_INDEX(2 * size_of::<isize>() as i32);
+    const DIALOG: WINDOW_LONG_PTR_INDEX = WINDOW_LONG_PTR_INDEX(2 * size_of::<isize>() as i32);
     if message == WM_INITDIALOG {
-        // SAFETY: The window belongs to this thread, and `lparam` is the form given by `show`,
+        // SAFETY: The window belongs to this thread, and `lparam` is the `Dialog` given by `show`,
         // which outlives the dialog.
         unsafe {
-            SetWindowLongPtrW(dialog, FORM, lparam.0);
-            let form = &*(lparam.0 as *const Form);
+            SetWindowLongPtrW(dialog, DIALOG, lparam.0);
+            let Dialog { form, icons } = &*(lparam.0 as *const Dialog);
+            for (kind, icon) in icons {
+                let kind = WPARAM(*kind as usize);
+                SendMessageW(
+                    dialog,
+                    WM_SETICON,
+                    Some(kind),
+                    Some(LPARAM(icon.0.0 as isize)),
+                );
+            }
             if let Err(error) = SetDlgItemTextW(dialog, EDIT_ID, &HSTRING::from(&form.text)) {
                 eprintln!("cannot fill the input window: {error}");
             }
@@ -161,9 +191,10 @@ unsafe extern "system" fn dialog_procedure(
     if message != WM_COMMAND {
         return 0;
     }
-    // SAFETY: Commands also arrive before the initialization, when there is no form yet.
+    // SAFETY: Commands also arrive before the initialization, when there is nothing yet.
     // Afterwards it is the one that `show` keeps until the dialog ends.
-    let Some(form) = (unsafe { (GetWindowLongPtrW(dialog, FORM) as *const Form).as_ref() }) else {
+    let shown = unsafe { (GetWindowLongPtrW(dialog, DIALOG) as *const Dialog).as_ref() };
+    let Some(Dialog { form, .. }) = shown else {
         return 0;
     };
     let outcome = match wparam.0 as u16 as i32 {

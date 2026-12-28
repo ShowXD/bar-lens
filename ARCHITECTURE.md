@@ -201,6 +201,12 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
 - 以具名 mutex 限制同一個登入工作階段只執行一份。前一份被強制結束時，Windows 會釋放它。
 - 從工作管理員停用啟動項目時，登記仍存在，選單會繼續顯示已勾選 `[推論]`。
 
+### 圖示與選單
+
+- `build.rs` 以 Windows SDK 的 `rc.exe` 把 `barlens.ico` 與版本資訊編入執行檔，供工作管理員、通知區與輸入視窗使用，不需要額外的依賴。
+- 選單使用系統選單。圖示取自 Windows 11 內建的 Segoe Fluent Icons，開啟時依 DPI 與深淺色繪製。
+- 深色選單使用 `uxtheme.dll` 序號 135（`SetPreferredAppMode`）與 136（`FlushMenuThemes`）。這兩個函式沒有公開文件，在 build 26300.10251 有效 `[實測]`（E1，2026-12-28）。找不到時選單維持淺色；如果日後序號改為其他函式，行為無法預期 `[推論]`，更新 Windows 後需要複查。
+
 ## Live Preview
 
 - 使用 Overlay Host 與 DWM Thumbnail。`rcSource` 可指定來源區域，`fSourceClientAreaOnly` 可只取工作區。`[文件]` [DWM_THUMBNAIL_PROPERTIES](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ns-dwmapi-dwm_thumbnail_properties)
@@ -218,7 +224,7 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
   - 瀏覽器啟動時會搶走鍵盤焦點，使用者的輸入會進到看不見的視窗；以 `SW_SHOWNOACTIVATE` 啟動無效 `[實測]`（E1，2026-12-24，Brave）。因此啟動前以 `LockSetForegroundWindow` 鎖定前景視窗，找到播放器後解除。使用者自行切換視窗時，Windows 會自動解除鎖定 `[文件]`（[LockSetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-locksetforegroundwindow)）。
   - 瀏覽器放進 `KILL_ON_JOB_CLOSE` 的 job object，BarLens 結束或當掉時會一起關閉。
   - 使用 BarLens 專用的固定設定檔，位於 `%LOCALAPPDATA%\BarLens\barlens-video-<瀏覽器>`，保留登入、擴充元件與阻擋清單。登入資料由瀏覽器管理，BarLens 不讀取。要清除時，在設定視窗中清除，或結束 BarLens 後刪除該資料夾。
-  - 選單的「設定影片瀏覽器」以一般視窗開啟這個設定檔。同一個設定檔只能由一個瀏覽器使用，因此設定視窗開著時不能播放影片。以 Chromium 的 `lockfile` 判斷是否使用中 `[實測]`（E1，2026-12-24，Brave），這不是公開契約。
+  - 選單的「設定 → 影片瀏覽器」以一般視窗開啟這個設定檔。同一個設定檔只能由一個瀏覽器使用，因此設定視窗開著時不能播放影片。以 Chromium 的 `lockfile` 判斷是否使用中 `[實測]`（E1，2026-12-24，Brave），這不是公開契約。
   - 不在使用者平常的瀏覽器中播放：同一個瀏覽器只提供一個系統媒體項目，影片視窗會取代使用者的分頁，無法跟隨 `[實測]`（E1，2026-12-24，Brave）。
   - 以系統管理員權限執行時，Chromium 會結束原本的程序（`[推論]` 自行降權重啟），因此無法使用，BarLens 會顯示訊息後結束。
   - 這種方式播放的是一般網頁，不使用內嵌播放器 API。聲音、登入、受 DRM 保護的內容、長時間播放，`[未驗證]`；服務條款見下方。廣告是否封鎖由使用者的瀏覽器決定，BarLens 不處理；也不下載影片或繞過內容保護。
