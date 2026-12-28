@@ -92,7 +92,7 @@ impl Day {
     }
 
     /// Seconds since 1970 in UTC when the clocks in Taiwan show `time_of_day` on this date.
-    fn time(self, time_of_day: i64) -> i64 {
+    pub fn time(self, time_of_day: i64) -> i64 {
         self.0 * DAY + time_of_day - UTC_OFFSET
     }
 }

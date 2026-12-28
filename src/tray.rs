@@ -45,6 +45,7 @@ pub enum MenuCommand {
     VolumeDown,
     CloseVideo,
     SetUpBrowser,
+    SetKey,
     Quit,
 }
 
@@ -465,6 +466,7 @@ pub fn show_menu(
             MF_STRING,
             w!("設定影片瀏覽器(&S)"),
         ),
+        (MenuCommand::SetKey, MF_STRING, w!("設定 Fugle 金鑰(&K)")),
         (MenuCommand::Quit, MF_STRING, w!("結束 BarLens(&X)")),
     ];
     // SAFETY: The strings are static, `menu` outlives the calls and `window` belongs to this thread.

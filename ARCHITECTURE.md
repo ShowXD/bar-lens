@@ -121,7 +121,9 @@ Windows Platform（唯一含 unsafe 的層）
 | --- | --- | --- |
 | UI thread | 視窗、訊息迴圈、繪圖 | 不得阻塞 |
 | UI Automation worker | 量測工作列按鈕與通知區 | 以 `COINIT_MULTITHREADED` 初始化 COM，不擁有任何視窗 |
-| 網路 runtime（Phase 3） | REST、WebSocket、SSE | 只以訊息把結果交給 UI thread |
+| 休市日 worker | 下載休市日 | 只以訊息通知 UI thread |
+| Fugle worker 與接收執行緒 | REST、合併；接收 WebSocket | UI thread 只讀取快照，每次更新以訊息通知 |
+| 金鑰視窗 | 輸入金鑰，讀寫認證管理員 | 擁有自己的對話框，不影響 UI thread |
 
 - 微軟建議，client 若可能與自己的 UI 互動，就在獨立的執行緒呼叫 UI Automation。該執行緒應是 MTA，而且不擁有視窗。`[文件]` [Understanding Threading Issues](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-threading)
 - UI Automation 的物件在 worker 內建立、使用與釋放，並在釋放之後才呼叫 `CoUninitialize`。只有純數值的矩形會離開該執行緒。
@@ -353,6 +355,15 @@ Provider 介面只輸出正規化資料，不外洩供應商的欄位名稱。�
 來源：[方案及價格](https://developer.fugle.tw/docs/pricing)、[使用規範與聲明](https://developer.fugle.tw/docs/data/intro)、[完整 API 文件](https://developer.fugle.tw/llms-full.txt)。
 
 因此，**台指期功能不能使用 Fugle 免費方案。** 期貨的 `intraday/ticker` 另有 `referencePrice` 欄位，可依日盤或夜盤查詢；指數沒有這個欄位，以 `previousClose` 取代 `[文件]`（查證日期 2026-12-24）。
+
+Provider（`src/fugle.rs`）的做法：
+
+- 一條連線同時訂閱加權與櫃買指數的 `candles` 頻道，切換商品不需重新訂閱。歷史 K 線與參考價用 REST 的 `candles` 與 `ticker` 取得。
+- 參考價只在日期與顯示的時段相同時使用。
+- 重連間隔由 5 秒倍增到 300 秒，超過速率或連線數限制時至少 60 秒。金鑰無效或方案不支援時不重試，等使用者更換金鑰。
+- 最後一根 K 線開始後超過 150 秒，就視為過期；收盤後則與收盤時間比較。這個門檻是推論 `[推論]`。
+- 75 秒沒有任何訊息就重連。WinHTTP 的接收逾時選項對 WebSocket 無效 `[實測]`（build 26300.10251，2026-12-28），所以由程式計算。
+- 金鑰存在 Windows 認證管理員的 `BarLens/Fugle`，只放進 WebSocket 驗證訊息與 `X-API-KEY` 標頭。
 
 ### Shioaji
 

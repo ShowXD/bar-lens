@@ -95,7 +95,7 @@ pub fn load(today: Day) -> Calendar {
 }
 
 fn update() -> Result<()> {
-    let body = http::get(SERVER, PATH)?;
+    let body = http::get(SERVER, PATH, None)?;
     let text = String::from_utf8(body).map_err(|_| invalid("not UTF-8"))?;
     // Each year on its own, because the list drops the current year before it ends.
     for (year, days) in parse(&text)? {
