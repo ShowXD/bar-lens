@@ -15,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
+use crate::autostart;
 use crate::chart::Card;
 use crate::control_bar::Control;
 use crate::fugle::Fugle;
@@ -47,6 +48,7 @@ const OPEN_MENU: u32 = WM_APP + 4;
 const TRAY_ICON_USED: u32 = WM_APP + 5;
 const HOLIDAYS_CHANGED: u32 = WM_APP + 6;
 const QUOTES_CHANGED: u32 = WM_APP + 7;
+const AUTOSTART_FAILED: u32 = WM_APP + 8;
 
 const INSTRUMENT_SETTING: &str = "Instrument";
 const HOVER_TIMER: usize = 3;
@@ -600,6 +602,23 @@ impl Application {
         }
     }
 
+    fn toggle_autostart(&self) {
+        if autostart::is_enabled() {
+            if let Err(error) = autostart::disable() {
+                eprintln!("cannot disable the automatic start: {error}");
+                self.report_autostart_failure();
+            }
+        } else {
+            let controller = self.controller.0 as isize;
+            autostart::enable(move || post(HWND(controller as _), AUTOSTART_FAILED));
+        }
+    }
+
+    fn report_autostart_failure(&self) {
+        self.tray
+            .show_error("無法變更自動啟動", "請稍後從選單再試一次。");
+    }
+
     /// Returns whether the user wants to quit.
     fn open_menu(&mut self) -> bool {
         let has_video = self
@@ -676,6 +695,7 @@ impl Application {
             Some(MenuCommand::SetUpBrowser) => self.play_video(VideoChoice::SetUp),
             Some(MenuCommand::SetWatchlist) => self.fugle.show_watchlist_window(),
             Some(MenuCommand::SetKey) => self.fugle.show_key_window(),
+            Some(MenuCommand::ToggleAutostart) => self.toggle_autostart(),
             Some(MenuCommand::Quit) => return true,
             Some(MenuCommand::VolumeUp | MenuCommand::VolumeDown) | None => {}
         }
@@ -796,6 +816,11 @@ fn create_controller() -> Result<Window> {
 }
 
 pub fn run(video: Option<VideoRequest>) -> Result<()> {
+    let Some(_instance) = platform::claim_instance()? else {
+        println!("BarLens is already running");
+        platform::show_message("BarLens 已經在執行。請用通知區的圖示操作。");
+        return Ok(());
+    };
     overlay::register_class()?;
     // Declared before the controller, so that waiting for the browser happens after the controller
     // is gone. The watchdog would otherwise take the wait for a hang.
@@ -831,6 +856,7 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
             return Err(Error::from_thread());
         }
     }
+    autostart::update();
     holidays::keep_updated(move || post(HWND(window as _), HOLIDAYS_CHANGED));
     // Last, so that a slow start does not count as a hang.
     watchdog::start()?;
@@ -855,6 +881,9 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
                 if application.open_menu() {
                     break Ok(());
                 }
+            }
+            AUTOSTART_FAILED if message.hwnd == controller.0 => {
+                application.report_autostart_failure();
             }
             HOLIDAYS_CHANGED if message.hwnd == controller.0 => {
                 application.calendar = holidays::load(Day::at(now()));

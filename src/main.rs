@@ -1,3 +1,7 @@
+// Otherwise the automatic start would open a console. Its output can still be redirected.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod autostart;
 mod chart;
 mod control_bar;
 mod dwm_probe;

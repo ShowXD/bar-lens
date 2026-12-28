@@ -26,6 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 
+use crate::autostart;
 use crate::video::VideoControls;
 
 const ICON_ID: u32 = 1;
@@ -47,6 +48,7 @@ pub enum MenuCommand {
     SetUpBrowser,
     SetWatchlist,
     SetKey,
+    ToggleAutostart,
     Quit,
 }
 
@@ -416,6 +418,11 @@ pub fn show_menu(
         MF_GRAYED
     };
     let volume = controls.and_then(|controls| controls.volume);
+    let starting = if autostart::is_enabled() {
+        MF_CHECKED
+    } else {
+        MF_STRING
+    };
     let sound = if volume.is_some() {
         MF_STRING
     } else {
@@ -469,6 +476,11 @@ pub fn show_menu(
         ),
         (MenuCommand::SetWatchlist, MF_STRING, w!("設定自選股票(&E)")),
         (MenuCommand::SetKey, MF_STRING, w!("設定 Fugle 金鑰(&K)")),
+        (
+            MenuCommand::ToggleAutostart,
+            starting,
+            w!("開機時自動啟動(&A)"),
+        ),
         (MenuCommand::Quit, MF_STRING, w!("結束 BarLens(&X)")),
     ];
     // SAFETY: The strings are static, `menu` outlives the calls and `window` belongs to this thread.

@@ -193,6 +193,14 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
 - DirectComposition 也能綁定同程序的子視窗，是效能不足時的備案。`[文件]` [CreateTargetForHwnd](https://learn.microsoft.com/en-us/windows/win32/api/dcomp/nf-dcomp-idcompositiondevice-createtargetforhwnd)
 - 透明效果在 E1 的工作列上呈現正確 `[實測]`。
 
+### 自動啟動與單一執行個體
+
+- 勾選「開機時自動啟動」時，把執行檔複製到 `%LOCALAPPDATA%\Programs\BarLens`，再登記到 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，不需要系統管理員權限。登記的是副本，因此清理或移動開發資料夾不影響啟動。路徑加上引號，避免空格使 Windows 執行到其他程式。
+- 每次啟動時，若已登記且副本與目前的執行檔不同，就在工作執行緒更新副本；最後執行的版本會成為登記的版本。取消勾選只移除登記。
+- 發布版是視窗程式，不會出現主控台；輸出仍可重新導向。自動啟動時沒有輸出檔，因此不保留日誌。
+- 以具名 mutex 限制同一個登入工作階段只執行一份。前一份被強制結束時，Windows 會釋放它。
+- 從工作管理員停用啟動項目時，登記仍存在，選單會繼續顯示已勾選 `[推論]`。
+
 ## Live Preview
 
 - 使用 Overlay Host 與 DWM Thumbnail。`rcSource` 可指定來源區域，`fSourceClientAreaOnly` 可只取工作區。`[文件]` [DWM_THUMBNAIL_PROPERTIES](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ns-dwmapi-dwm_thumbnail_properties)
