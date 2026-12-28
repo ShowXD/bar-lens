@@ -43,7 +43,6 @@ impl Day {
     }
 
     /// `None` when there is no such date.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the list of holidays needs it"))]
     pub fn from_date(year: i32, month: u32, day: u32) -> Option<Self> {
         if !(1..=days_in_month(year, month)?).contains(&day) {
             return None;

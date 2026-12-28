@@ -16,6 +16,7 @@ use windows::core::{Error, PCWSTR, Result, w};
 
 use crate::chart::Card;
 use crate::control_bar::Control;
+use crate::holidays;
 use crate::layout::{FreeSpace, Rect, Side};
 use crate::overlay::{self, CLOSE_VIDEO, OverlayHost, Source, VIDEO_CLICKED};
 use crate::placement::{self, VideoPlace};
@@ -23,6 +24,7 @@ use crate::platform;
 use crate::preview::{self, SourceStatus, WindowSource};
 use crate::quotes::{self, INSTRUMENTS, Instrument};
 use crate::render::{Appearance, Renderer};
+use crate::sessions::{Calendar, Day};
 use crate::taskbar::{self, Taskbar, TaskbarMonitor, Taskbars};
 use crate::tray::{self, MenuChoice, MenuCommand, Submenus, TrayIcon};
 use crate::video::{Video, VideoChoice, VideoCommand, VideoControls, VideoEvent, VideoRequest};
@@ -40,6 +42,7 @@ const VIDEO_CHANGED: u32 = WM_APP + 3;
 const OPEN_MENU: u32 = WM_APP + 4;
 /// Sent by Explorer; `lparam` holds the mouse message.
 const TRAY_ICON_USED: u32 = WM_APP + 5;
+const HOLIDAYS_CHANGED: u32 = WM_APP + 6;
 
 const INSTRUMENT_SETTING: &str = "Instrument";
 const HOVER_TIMER: usize = 3;
@@ -203,6 +206,7 @@ struct Application {
     taskbars: Taskbars,
     host: Option<EmbeddedHost>,
     instrument: &'static Instrument,
+    calendar: Calendar,
     // Declared before the video, whose drop waits for the browser.
     overlay: Option<OverlayHost>,
     video: Option<Video>,
@@ -272,13 +276,8 @@ impl Application {
     }
 
     fn card(&self) -> Card {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |time| time.as_secs() as i64);
-        let (status, session) = self
-            .instrument
-            .market
-            .status(now, &quotes::mock_calendar(now));
+        let now = now();
+        let (status, session) = self.instrument.market.status(now, &self.calendar);
         let quotes = quotes::mock_quotes(self.instrument, session.as_ref(), now);
         Card::new(self.instrument, status, session.as_ref(), &quotes)
     }
@@ -641,6 +640,13 @@ impl Application {
     }
 }
 
+/// In seconds since 1970 in UTC.
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs() as i64)
+}
+
 pub fn post(window: HWND, message: u32) {
     // SAFETY: Posts a parameterless message to our own window.
     if let Err(error) = unsafe { PostMessageW(Some(window), message, WPARAM(0), LPARAM(0)) } {
@@ -741,6 +747,7 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
         instrument: platform::read_setting(INSTRUMENT_SETTING)
             .and_then(|id| INSTRUMENTS.iter().find(|instrument| instrument.id == id))
             .unwrap_or(&INSTRUMENTS[0]),
+        calendar: holidays::load(Day::at(now())),
         video: video.map(|request| Video::play(request, None, controller.0, VIDEO_CHANGED)),
         overlay: None,
         video_place: VideoPlace::load(),
@@ -758,6 +765,8 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
             return Err(Error::from_thread());
         }
     }
+    let window = controller.0.0 as isize;
+    holidays::keep_updated(move || post(HWND(window as _), HOLIDAYS_CHANGED));
     // Last, so that a slow start does not count as a hang.
     watchdog::start()?;
     let mut message = MSG::default();
@@ -781,6 +790,10 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
                 if application.open_menu() {
                     break Ok(());
                 }
+            }
+            HOLIDAYS_CHANGED if message.hwnd == controller.0 => {
+                application.calendar = holidays::load(Day::at(now()));
+                application.refresh_widget();
             }
             VIDEO_CHANGED if message.hwnd == controller.0 => application.update_video(),
             VIDEO_CLICKED | CLOSE_VIDEO | WM_TIMER if application.is_overlay(message.hwnd) => {
