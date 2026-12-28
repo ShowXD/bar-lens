@@ -1,6 +1,9 @@
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_SUCCESS, HANDLE, HWND, WAIT_ABANDONED, WAIT_OBJECT_0,
 };
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW, RegSetKeyValueW,
 };
@@ -12,9 +15,10 @@ use windows::Win32::UI::HiDpi::{
     GetThreadDpiAwarenessContext, GetWindowDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+    DestroyIcon, GetSystemMetrics, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW,
+    MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MessageBoxW, SYSTEM_METRICS_INDEX,
 };
-use windows::core::{HSTRING, PCWSTR, Result, w};
+use windows::core::{HSTRING, PCSTR, PCWSTR, Result, w};
 
 /// `Local` limits it to the session of the user.
 const INSTANCE_NAME: PCWSTR = w!(r"Local\BarLensInstance");
@@ -155,4 +159,64 @@ pub fn show_message(text: &str) {
             MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
         )
     };
+}
+
+/// The icon of BarLens from the resources that `build.rs` embeds.
+pub struct AppIcon(pub HICON);
+
+impl AppIcon {
+    /// `metric` is `SM_CXSMICON` for a small icon and `SM_CXICON` for a big one.
+    pub fn load(metric: SYSTEM_METRICS_INDEX) -> Result<Self> {
+        const ICON_RESOURCE: PCWSTR = PCWSTR(1 as _);
+        // SAFETY: The resource belongs to this program, and `AppIcon` owns the icon.
+        unsafe {
+            let size = GetSystemMetrics(metric);
+            let module = GetModuleHandleW(None)?.into();
+            let icon = LoadImageW(
+                Some(module),
+                ICON_RESOURCE,
+                IMAGE_ICON,
+                size,
+                size,
+                LR_DEFAULTCOLOR,
+            )?;
+            Ok(Self(HICON(icon.0)))
+        }
+    }
+}
+
+impl Drop for AppIcon {
+    fn drop(&mut self) {
+        // SAFETY: The icon is owned and destroyed once.
+        if let Err(error) = unsafe { DestroyIcon(self.0) } {
+            eprintln!("cannot destroy an icon: {error}");
+        }
+    }
+}
+
+/// Lets the menus of this program follow the taskbar. Windows has no documented function for
+/// that, only these two without a name. Menus stay light when they are missing.
+pub fn set_menu_theme(is_light: bool) {
+    const SET_PREFERRED_APP_MODE: PCSTR = PCSTR(135 as _);
+    const FLUSH_MENU_THEMES: PCSTR = PCSTR(136 as _);
+    const FORCE_DARK: i32 = 2;
+    const FORCE_LIGHT: i32 = 3;
+    let mode = if is_light { FORCE_LIGHT } else { FORCE_DARK };
+    // SAFETY: Since Windows 10 1903 the ordinals 135 and 136 are functions with these signatures.
+    // BarLens needs Windows 11.
+    unsafe {
+        let Ok(module) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+        else {
+            return;
+        };
+        let set = GetProcAddress(module, SET_PREFERRED_APP_MODE);
+        let flush = GetProcAddress(module, FLUSH_MENU_THEMES);
+        if let (Some(set), Some(flush)) = (set, flush) {
+            type Unnamed = unsafe extern "system" fn() -> isize;
+            type SetPreferredAppMode = unsafe extern "system" fn(i32) -> i32;
+            type FlushMenuThemes = unsafe extern "system" fn();
+            std::mem::transmute::<Unnamed, SetPreferredAppMode>(set)(mode);
+            std::mem::transmute::<Unnamed, FlushMenuThemes>(flush)();
+        }
+    }
 }
