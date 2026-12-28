@@ -53,7 +53,7 @@ pub enum Icon {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Card {
-    pub name: &'static str,
+    pub name: String,
     /// `None` without quotes.
     pub price: Option<String>,
     /// `None` without quotes or without a reference.
@@ -90,7 +90,7 @@ impl Card {
             }
         });
         Self {
-            name: instrument.name,
+            name: instrument.name.to_string(),
             price: last.map(|last| price_text(last, instrument.decimals)),
             change,
             trend,
@@ -194,7 +194,7 @@ fn lines(session: &Session, quotes: &Quotes) -> Vec<Line> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quotes::{Candle, INSTRUMENTS};
+    use crate::quotes::{Candle, TAIEX};
     use crate::sessions::SessionKind;
 
     const SESSION: Session = Session {
@@ -225,7 +225,7 @@ mod tests {
     }
 
     fn card(status: MarketSessionStatus, quotes: &Quotes) -> Card {
-        Card::new(&INSTRUMENTS[0], status, Some(&SESSION), quotes)
+        Card::new(&TAIEX, status, Some(&SESSION), quotes)
     }
 
     fn close(left: f64, right: f64) -> bool {

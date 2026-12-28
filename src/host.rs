@@ -23,7 +23,7 @@ use crate::overlay::{self, CLOSE_VIDEO, OverlayHost, Source, VIDEO_CLICKED};
 use crate::placement::{self, VideoPlace};
 use crate::platform;
 use crate::preview::{self, SourceStatus, WindowSource};
-use crate::quotes::{self, INSTRUMENTS, Instrument, MarketProviderStatus};
+use crate::quotes::{self, Instrument, MarketProviderStatus};
 use crate::render::{Appearance, Renderer};
 use crate::sessions::{Calendar, Day};
 use crate::taskbar::{self, Taskbar, TaskbarMonitor, Taskbars};
@@ -207,7 +207,8 @@ struct Application {
     monitor: TaskbarMonitor,
     taskbars: Taskbars,
     host: Option<EmbeddedHost>,
-    instrument: &'static Instrument,
+    /// The identifier of the chosen instrument, which may be missing at the moment.
+    instrument: Option<String>,
     calendar: Calendar,
     fugle: Fugle,
     /// What the user was last told about.
@@ -280,14 +281,24 @@ impl Application {
         }
     }
 
+    /// The chosen instrument, or the first one while that is missing.
+    fn shown_instrument(&self) -> Instrument {
+        let mut instruments = self.fugle.instruments();
+        let index = instruments
+            .iter()
+            .position(|instrument| Some(&*instrument.id) == self.instrument.as_deref());
+        instruments.swap_remove(index.unwrap_or(0))
+    }
+
     fn card(&self) -> Card {
         let now = now();
-        let (status, session) = self.instrument.market.status(now, &self.calendar);
+        let instrument = self.shown_instrument();
+        let (status, session) = instrument.market.status(now, &self.calendar);
         let quotes = self
             .fugle
-            .quotes(self.instrument, session.as_ref(), now)
-            .unwrap_or_else(|| quotes::mock_quotes(self.instrument, session.as_ref(), now));
-        Card::new(self.instrument, status, session.as_ref(), &quotes)
+            .quotes(&instrument, session.as_ref(), now)
+            .unwrap_or_else(|| quotes::mock_quotes(&instrument, session.as_ref(), now));
+        Card::new(&instrument, status, session.as_ref(), &quotes)
     }
 
     /// Time passes without any other event.
@@ -331,11 +342,11 @@ impl Application {
         }
     }
 
-    fn show_instrument(&mut self, instrument: &'static Instrument) {
-        if let Err(error) = platform::write_setting(INSTRUMENT_SETTING, instrument.id) {
+    fn show_instrument(&mut self, instrument: &Instrument) {
+        if let Err(error) = platform::write_setting(INSTRUMENT_SETTING, &instrument.id) {
             eprintln!("cannot save the instrument: {error}");
         }
-        self.instrument = instrument;
+        self.instrument = Some(instrument.id.to_string());
         self.refresh_widget();
     }
 
@@ -558,9 +569,9 @@ impl Application {
     }
 
     /// Follows a choice that leaves the menu open.
-    fn adjust(&mut self, choice: MenuChoice) {
+    fn adjust(&mut self, choice: MenuChoice, instruments: &[Instrument]) {
         match choice {
-            MenuChoice::Instrument(index) => self.show_instrument(&INSTRUMENTS[index]),
+            MenuChoice::Instrument(index) => self.show_instrument(&instruments[index]),
             MenuChoice::Command(MenuCommand::VolumeUp) => self.change_volume(VOLUME_STEP),
             MenuChoice::Command(MenuCommand::VolumeDown) => self.change_volume(-VOLUME_STEP),
             _ => {}
@@ -588,12 +599,15 @@ impl Application {
             .iter()
             .map(|(source, title)| (title.clone(), Some(source) == self.previewed()))
             .collect();
+        // The list may change while the menu is open.
+        let instruments = self.fugle.instruments();
+        let shown = self.shown_instrument();
         let submenus = Submenus {
             places: texts,
             windows,
-            instruments: INSTRUMENTS
+            instruments: instruments
                 .iter()
-                .map(|instrument| (instrument.name.into(), instrument == self.instrument))
+                .map(|instrument| (instrument.name.to_string(), instrument.id == shown.id))
                 .collect(),
         };
         let choice = tray::show_menu(
@@ -603,7 +617,7 @@ impl Application {
             self.controls,
             &submenus,
             self.previewed().is_some(),
-            &mut |choice| self.adjust(choice),
+            &mut |choice| self.adjust(choice, &instruments),
         )
         .unwrap_or_else(|error| {
             eprintln!("cannot show the menu: {error}");
@@ -614,7 +628,7 @@ impl Application {
                 choice @ (MenuChoice::Instrument(_)
                 | MenuChoice::Command(MenuCommand::VolumeUp | MenuCommand::VolumeDown)),
             ) => {
-                self.adjust(choice);
+                self.adjust(choice, &instruments);
                 None
             }
             Some(MenuChoice::Command(command)) => Some(command),
@@ -638,6 +652,7 @@ impl Application {
             Some(MenuCommand::ToggleMute) => self.control_video(VideoCommand::ToggleMute),
             Some(MenuCommand::CloseVideo) => self.close_video(),
             Some(MenuCommand::SetUpBrowser) => self.play_video(VideoChoice::SetUp),
+            Some(MenuCommand::SetWatchlist) => self.fugle.show_watchlist_window(),
             Some(MenuCommand::SetKey) => self.fugle.show_key_window(),
             Some(MenuCommand::Quit) => return true,
             Some(MenuCommand::VolumeUp | MenuCommand::VolumeDown) | None => {}
@@ -772,9 +787,7 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
         monitor: taskbar::monitor(controller.0, TASKBAR_CHANGED),
         taskbars: Taskbars::default(),
         host: None,
-        instrument: platform::read_setting(INSTRUMENT_SETTING)
-            .and_then(|id| INSTRUMENTS.iter().find(|instrument| instrument.id == id))
-            .unwrap_or(&INSTRUMENTS[0]),
+        instrument: platform::read_setting(INSTRUMENT_SETTING),
         calendar: holidays::load(Day::at(now())),
         fugle: Fugle::start(move || post(HWND(window as _), QUOTES_CHANGED)),
         provider: MarketProviderStatus::Unknown,

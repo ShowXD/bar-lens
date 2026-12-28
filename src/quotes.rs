@@ -1,38 +1,33 @@
 //! Quotes in the form every provider delivers them, and a provider that makes them up.
 
+use std::borrow::Cow;
+
 use crate::sessions::{Day, Market, Session};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instrument {
-    /// Identifies the instrument in the settings.
-    pub id: &'static str,
-    pub name: &'static str,
+    /// Identifies the instrument in the settings. That of a stock is its code.
+    pub id: Cow<'static, str>,
+    pub name: Cow<'static, str>,
     pub market: Market,
     pub decimals: usize,
 }
 
-pub const INSTRUMENTS: [Instrument; 3] = [
-    Instrument {
-        id: "TAIEX",
-        name: "加權指數",
-        market: Market::Spot,
-        decimals: 2,
+pub const TAIEX: Instrument = Instrument {
+    id: Cow::Borrowed("TAIEX"),
+    name: Cow::Borrowed("加權指數"),
+    market: Market::Spot,
+    decimals: 2,
+};
+
+pub const TXF: Instrument = Instrument {
+    id: Cow::Borrowed("TXF"),
+    name: Cow::Borrowed("台指期"),
+    market: Market::IndexFutures {
+        last_day: Day::DISTANT,
     },
-    Instrument {
-        id: "TPEX",
-        name: "櫃買指數",
-        market: Market::Spot,
-        decimals: 2,
-    },
-    Instrument {
-        id: "TXF",
-        name: "台指期",
-        market: Market::IndexFutures {
-            last_day: Day::DISTANT,
-        },
-        decimals: 0,
-    },
-];
+    decimals: 0,
+};
 
 /// What was traded within a minute.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -142,7 +137,7 @@ mod tests {
     fn makes_up_quotes_until_now() {
         // 2026-12-24 10:00 in Taiwan, a Thursday.
         let now = 1_798_077_600;
-        let taiex = &INSTRUMENTS[0];
+        let taiex = &TAIEX;
         let (_, session) = taiex.market.status(now, &calendar(now));
         let quotes = mock_quotes(taiex, session.as_ref(), now);
         assert!(quotes.is_mock);
@@ -157,7 +152,7 @@ mod tests {
     #[test]
     fn has_no_quotes_before_the_session() {
         let now = 1_798_077_600 - 2 * 3600;
-        let taiex = &INSTRUMENTS[0];
+        let taiex = &TAIEX;
         let (_, session) = taiex.market.status(now, &calendar(now));
         let quotes = mock_quotes(taiex, session.as_ref(), now);
         assert_eq!(quotes.candles, []);

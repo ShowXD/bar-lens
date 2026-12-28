@@ -6,6 +6,7 @@ mod fugle;
 mod holidays;
 mod host;
 mod http;
+mod input;
 mod key;
 mod layout;
 mod media;
@@ -21,6 +22,7 @@ mod taskbar;
 mod tray;
 mod video;
 mod watchdog;
+mod watchlist;
 mod youtube;
 
 use std::process::ExitCode;
