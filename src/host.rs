@@ -16,13 +16,14 @@ use windows::core::{Error, PCWSTR, Result, w};
 
 use crate::chart::Card;
 use crate::control_bar::Control;
+use crate::fugle::Fugle;
 use crate::holidays;
 use crate::layout::{FreeSpace, Rect, Side};
 use crate::overlay::{self, CLOSE_VIDEO, OverlayHost, Source, VIDEO_CLICKED};
 use crate::placement::{self, VideoPlace};
 use crate::platform;
 use crate::preview::{self, SourceStatus, WindowSource};
-use crate::quotes::{self, INSTRUMENTS, Instrument};
+use crate::quotes::{self, INSTRUMENTS, Instrument, MarketProviderStatus};
 use crate::render::{Appearance, Renderer};
 use crate::sessions::{Calendar, Day};
 use crate::taskbar::{self, Taskbar, TaskbarMonitor, Taskbars};
@@ -43,6 +44,7 @@ const OPEN_MENU: u32 = WM_APP + 4;
 /// Sent by Explorer; `lparam` holds the mouse message.
 const TRAY_ICON_USED: u32 = WM_APP + 5;
 const HOLIDAYS_CHANGED: u32 = WM_APP + 6;
+const QUOTES_CHANGED: u32 = WM_APP + 7;
 
 const INSTRUMENT_SETTING: &str = "Instrument";
 const HOVER_TIMER: usize = 3;
@@ -207,6 +209,9 @@ struct Application {
     host: Option<EmbeddedHost>,
     instrument: &'static Instrument,
     calendar: Calendar,
+    fugle: Fugle,
+    /// What the user was last told about.
+    provider: MarketProviderStatus,
     // Declared before the video, whose drop waits for the browser.
     overlay: Option<OverlayHost>,
     video: Option<Video>,
@@ -278,7 +283,10 @@ impl Application {
     fn card(&self) -> Card {
         let now = now();
         let (status, session) = self.instrument.market.status(now, &self.calendar);
-        let quotes = quotes::mock_quotes(self.instrument, session.as_ref(), now);
+        let quotes = self
+            .fugle
+            .quotes(self.instrument, session.as_ref(), now)
+            .unwrap_or_else(|| quotes::mock_quotes(self.instrument, session.as_ref(), now));
         Card::new(self.instrument, status, session.as_ref(), &quotes)
     }
 
@@ -295,6 +303,23 @@ impl Application {
         {
             eprintln!("cannot draw the widget: {error}");
         }
+    }
+
+    fn update_quotes(&mut self) {
+        let provider = self.fugle.provider();
+        if provider != self.provider {
+            self.provider = provider;
+            // Only the user can solve these. The icon on the widget shows the others.
+            let text = match provider {
+                MarketProviderStatus::InvalidKey => Some("Fugle 不接受這組金鑰，請重新設定。"),
+                MarketProviderStatus::PlanTooSmall => Some("你的 Fugle 方案不包含這項行情。"),
+                _ => None,
+            };
+            if let Some(text) = text {
+                self.tray.show_error("無法取得行情", text);
+            }
+        }
+        self.refresh_widget();
     }
 
     fn follow_pointer(&mut self) {
@@ -613,12 +638,14 @@ impl Application {
             Some(MenuCommand::ToggleMute) => self.control_video(VideoCommand::ToggleMute),
             Some(MenuCommand::CloseVideo) => self.close_video(),
             Some(MenuCommand::SetUpBrowser) => self.play_video(VideoChoice::SetUp),
+            Some(MenuCommand::SetKey) => self.fugle.show_key_window(),
             Some(MenuCommand::Quit) => return true,
             Some(MenuCommand::VolumeUp | MenuCommand::VolumeDown) | None => {}
         }
         // Catch up with the messages that were lost while the menu was open.
         self.remeasure();
         self.update_video();
+        self.update_quotes();
         self.update();
         false
     }
@@ -737,6 +764,7 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
     // is gone. The watchdog would otherwise take the wait for a hang.
     let mut application;
     let controller = create_controller()?;
+    let window = controller.0.0 as isize;
     application = Application {
         controller: controller.0,
         tray: TrayIcon::new(controller.0, TRAY_ICON_USED),
@@ -748,6 +776,8 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
             .and_then(|id| INSTRUMENTS.iter().find(|instrument| instrument.id == id))
             .unwrap_or(&INSTRUMENTS[0]),
         calendar: holidays::load(Day::at(now())),
+        fugle: Fugle::start(move || post(HWND(window as _), QUOTES_CHANGED)),
+        provider: MarketProviderStatus::Unknown,
         video: video.map(|request| Video::play(request, None, controller.0, VIDEO_CHANGED)),
         overlay: None,
         video_place: VideoPlace::load(),
@@ -765,7 +795,6 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
             return Err(Error::from_thread());
         }
     }
-    let window = controller.0.0 as isize;
     holidays::keep_updated(move || post(HWND(window as _), HOLIDAYS_CHANGED));
     // Last, so that a slow start does not count as a hang.
     watchdog::start()?;
@@ -795,6 +824,7 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
                 application.calendar = holidays::load(Day::at(now()));
                 application.refresh_widget();
             }
+            QUOTES_CHANGED if message.hwnd == controller.0 => application.update_quotes(),
             VIDEO_CHANGED if message.hwnd == controller.0 => application.update_video(),
             VIDEO_CLICKED | CLOSE_VIDEO | WM_TIMER if application.is_overlay(message.hwnd) => {
                 match message.message {

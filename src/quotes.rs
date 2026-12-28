@@ -46,7 +46,6 @@ pub struct Candle {
 
 /// Whether the channel to the provider works.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "the first real provider needs them")]
 pub enum ConnectionStatus {
     Disconnected,
     Connecting,
@@ -64,7 +63,6 @@ pub enum MarketDataFreshness {
 
 /// Whether the provider serves this user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "the first real provider needs them")]
 pub enum MarketProviderStatus {
     Available,
     Down,
