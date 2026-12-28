@@ -30,7 +30,7 @@ impl Rect {
     }
 }
 
-/// Where the video goes on its taskbar.
+/// Where a widget goes on its taskbar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     NotificationArea,
@@ -61,88 +61,72 @@ impl TaskbarGeometry {
             .filter(|obstacle| obstacle.left < self.notification_left - ROUNDING_PIXELS)
     }
 
-    /// The first room from the left for a video, or `None` when it does not fit anywhere. That is
-    /// not at the edge when the Start button or the Widgets button is there.
-    pub fn leftmost_video(&self) -> Option<Rect> {
-        let gap = to_pixels(GAP_DIP, self.dpi);
-        let width = video_width(self.height);
-        let mut obstacles: Vec<_> = self.obstacles_before_notification_area().collect();
-        obstacles.sort_by_key(|obstacle| obstacle.left);
-        let mut left = gap;
-        for obstacle in obstacles {
-            if left + width + gap <= obstacle.left {
-                break;
-            }
-            left = left.max(obstacle.right + gap);
+    /// A 16:9 area of the taskbar's height, or `None` when it does not fit.
+    pub fn place_video(&self, side: Side) -> Option<Rect> {
+        let width = self.height * 16 / 9;
+        self.place(side, width, width)
+    }
+
+    /// An area for the chart, which can shrink, or `None` when it does not fit.
+    pub fn place_chart(&self, side: Side) -> Option<Rect> {
+        self.place(
+            side,
+            to_pixels(MINIMUM_WIDTH_DIP, self.dpi),
+            to_pixels(PREFERRED_WIDTH_DIP, self.dpi),
+        )
+    }
+
+    /// What is left for the next widget after one was placed at `area`.
+    pub fn without(mut self, area: Rect, side: Side) -> Self {
+        match side {
+            Side::NotificationArea => self.notification_left = area.left,
+            Side::Left => self.obstacles.push(area),
         }
-        (left + width + gap <= self.notification_left).then_some(Rect {
+        self
+    }
+
+    fn place(&self, side: Side, minimum_width: i32, preferred_width: i32) -> Option<Rect> {
+        let gap = to_pixels(GAP_DIP, self.dpi);
+        let end = self.notification_left - gap;
+        let (left, right) = match side {
+            Side::NotificationArea => {
+                // An obstacle reaching into the notification area leaves no room.
+                let last_obstacle_right = self.last_obstacle().map_or(0, |last| last.right);
+                (last_obstacle_right + gap, end)
+            }
+            Side::Left => self.first_room(minimum_width, gap, end),
+        };
+        let width = (right - left).min(preferred_width);
+        if width < minimum_width {
+            return None;
+        }
+        let left = match side {
+            Side::NotificationArea => right - width,
+            Side::Left => left,
+        };
+        Some(Rect {
             left,
             top: 0,
             right: left + width,
             bottom: self.height,
         })
     }
-}
 
-/// The free part of the taskbar left of the notification area. Widgets take their places from
-/// right to left, so the first one gets its room before the others.
-pub struct FreeSpace {
-    left: i32,
-    right: i32,
-    height: i32,
-    dpi: u32,
-}
-
-impl FreeSpace {
-    pub fn beside_notification_area(taskbar: &TaskbarGeometry) -> Self {
-        // An obstacle reaching into the notification area leaves no room, so every widget hides.
-        let last_obstacle_right = taskbar.last_obstacle().map_or(0, |obstacle| obstacle.right);
-        let gap = to_pixels(GAP_DIP, taskbar.dpi);
-        Self {
-            left: last_obstacle_right + gap,
-            right: taskbar.notification_left - gap,
-            height: taskbar.height,
-            dpi: taskbar.dpi,
+    /// The first room from the left with this width, or else the last one. That is not at the edge
+    /// when the Start button or the Widgets button is there.
+    fn first_room(&self, minimum_width: i32, gap: i32, end: i32) -> (i32, i32) {
+        let mut obstacles: Vec<_> = self.obstacles_before_notification_area().collect();
+        obstacles.sort_by_key(|obstacle| obstacle.left);
+        let mut left = gap;
+        for obstacle in obstacles {
+            let right = obstacle.left - gap;
+            if right - left >= minimum_width {
+                return (left, right);
+            }
+            left = left.max(obstacle.right + gap);
         }
+        (left, end)
     }
-
-    /// A 16:9 area of the taskbar's height, or `None` when it does not fit.
-    pub fn take_video(&mut self) -> Option<Rect> {
-        let width = video_width(self.height);
-        self.take(width, width)
-    }
-
-    /// Keeps the following widgets to the right of `area`.
-    pub fn leave_out(&mut self, area: &Rect) {
-        self.left = self.left.max(area.right + to_pixels(GAP_DIP, self.dpi));
-    }
-
-    /// An area for a widget that can shrink, or `None` when it does not fit.
-    pub fn take_widget(&mut self) -> Option<Rect> {
-        self.take(
-            to_pixels(MINIMUM_WIDTH_DIP, self.dpi),
-            to_pixels(PREFERRED_WIDTH_DIP, self.dpi),
-        )
-    }
-
-    fn take(&mut self, minimum_width: i32, preferred_width: i32) -> Option<Rect> {
-        let available = self.right - self.left;
-        if available < minimum_width {
-            return None;
-        }
-        let area = Rect {
-            left: self.right - available.min(preferred_width),
-            top: 0,
-            right: self.right,
-            bottom: self.height,
-        };
-        self.right = area.left - to_pixels(GAP_DIP, self.dpi);
-        Some(area)
-    }
-}
-
-fn video_width(height: i32) -> i32 {
-    height * 16 / 9
 }
 
 pub fn to_pixels(dip: i32, dpi: u32) -> i32 {
@@ -154,14 +138,21 @@ mod tests {
     use super::*;
 
     fn place_widget(taskbar: &TaskbarGeometry) -> Option<Rect> {
-        FreeSpace::beside_notification_area(taskbar).take_widget()
+        taskbar.place_chart(Side::NotificationArea)
     }
 
-    /// The horizontal extent of the video and of the widget.
-    fn place_both(taskbar: &TaskbarGeometry) -> [Option<(i32, i32)>; 2] {
-        let mut space = FreeSpace::beside_notification_area(taskbar);
-        [space.take_video(), space.take_widget()]
-            .map(|area| area.map(|area| (area.left, area.right)))
+    /// The horizontal extent of the video and of the chart on the same taskbar.
+    fn place_both(
+        taskbar: &TaskbarGeometry,
+        video_side: Side,
+        chart_side: Side,
+    ) -> [Option<(i32, i32)>; 2] {
+        let video = taskbar.place_video(video_side);
+        let mut rest = taskbar.clone();
+        if let Some(area) = video {
+            rest = rest.without(area, video_side);
+        }
+        [video, rest.place_chart(chart_side)].map(|area| area.map(|area| (area.left, area.right)))
     }
 
     fn taskbar(dpi: u32, last_button_right: i32, notification_left: i32) -> TaskbarGeometry {
@@ -247,7 +238,11 @@ mod tests {
 
     #[test]
     fn places_the_widget_left_of_the_video() {
-        let areas = place_both(&taskbar(96, 1335, 1697));
+        let areas = place_both(
+            &taskbar(96, 1335, 1697),
+            Side::NotificationArea,
+            Side::NotificationArea,
+        );
         assert_eq!(areas, [Some((1604, 1689)), Some((1476, 1596))]);
     }
 
@@ -262,7 +257,7 @@ mod tests {
                 bottom: 48,
             })
             .collect();
-        taskbar.leftmost_video().map(|area| area.left)
+        taskbar.place_video(Side::Left).map(|area| area.left)
     }
 
     #[test]
@@ -279,28 +274,56 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_widget_away_from_a_video_on_the_left() {
-        let taskbar = taskbar(96, 1335, 1697);
-        let place = |video_right| {
-            let mut space = FreeSpace::beside_notification_area(&taskbar);
-            space.leave_out(&Rect {
-                left: video_right - 85,
-                top: 0,
-                right: video_right,
-                bottom: 48,
-            });
-            space.take_widget().map(|area| area.left)
+    fn keeps_the_chart_away_from_a_video_on_the_left() {
+        let mut taskbar = taskbar(96, 1335, 1697);
+        let areas = place_both(&taskbar, Side::Left, Side::NotificationArea);
+        assert_eq!(areas, [Some((8, 93)), Some((1569, 1689))]);
+        // Only the room behind the buttons is wide enough for the video.
+        taskbar.obstacles[0].left = 80;
+        let areas = place_both(&taskbar, Side::Left, Side::NotificationArea);
+        assert_eq!(areas, [Some((1343, 1428)), Some((1569, 1689))]);
+    }
+
+    #[test]
+    fn puts_the_chart_on_the_left() {
+        let mut taskbar = taskbar(96, 1335, 1697);
+        let areas = place_both(&taskbar, Side::NotificationArea, Side::Left);
+        assert_eq!(areas, [Some((1604, 1689)), Some((8, 128))]);
+        let areas = place_both(&taskbar, Side::Left, Side::Left);
+        assert_eq!(areas, [Some((8, 93)), Some((101, 221))]);
+        taskbar.obstacles[0].left = 120;
+        let place = |taskbar: &TaskbarGeometry| {
+            let area = taskbar.place_chart(Side::Left)?;
+            Some((area.left, area.right))
         };
-        assert_eq!(place(93), Some(1569));
-        assert_eq!(place(1570), Some(1578));
+        assert_eq!(place(&taskbar), Some((8, 112)));
+        taskbar.obstacles[0].left = 100;
+        assert_eq!(place(&taskbar), Some((1343, 1463)));
+        taskbar.obstacles[0].right = 1600;
+        assert_eq!(place(&taskbar), None);
     }
 
     #[test]
     fn shrinks_and_hides_the_widget_before_the_video() {
-        let areas = place_both(&taskbar(96, 1470, 1697));
+        let areas = place_both(
+            &taskbar(96, 1470, 1697),
+            Side::NotificationArea,
+            Side::NotificationArea,
+        );
         assert_eq!(areas, [Some((1604, 1689)), Some((1478, 1596))]);
-        let areas = place_both(&taskbar(96, 1500, 1697));
+        let areas = place_both(
+            &taskbar(96, 1500, 1697),
+            Side::NotificationArea,
+            Side::NotificationArea,
+        );
         assert_eq!(areas, [Some((1604, 1689)), None]);
-        assert_eq!(place_both(&taskbar(96, 1600, 1697)), [None, None]);
+        assert_eq!(
+            place_both(
+                &taskbar(96, 1600, 1697),
+                Side::NotificationArea,
+                Side::NotificationArea
+            ),
+            [None, None]
+        );
     }
 }

@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Error, PCWSTR, Result, w};
 
 use crate::host::Window;
-use crate::layout::{FreeSpace, Rect};
+use crate::layout::{Rect, Side};
 use crate::overlay::{Thumbnail, client_area, create_window};
 use crate::taskbar;
 
@@ -300,10 +300,11 @@ fn taskbar_area() -> Result<(HWND, Rect)> {
         .changes
         .recv_timeout(Duration::from_secs(5))
         .ok()
-        .and_then(|taskbars| taskbars.primary)
+        .and_then(|taskbars| taskbars.chart)
         .ok_or_else(|| Error::new(E_FAIL, "the taskbar could not be measured"))?;
-    let place = FreeSpace::beside_notification_area(&taskbar.geometry)
-        .take_video()
+    let place = taskbar
+        .geometry
+        .place_video(Side::NotificationArea)
         .ok_or_else(|| Error::new(E_FAIL, "no room on the taskbar"))?;
     let taskbar = HWND(taskbar.window as *mut _);
     let mut bounds = RECT::default();

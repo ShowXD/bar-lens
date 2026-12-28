@@ -5,13 +5,13 @@ use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, WPA
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GA_PARENT, GA_ROOT,
-    GWL_STYLE, GetAncestor, GetCursorPos, GetMessageW, GetWindowRect, HWND_TOP, IsWindow,
-    IsWindowVisible, KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetParent, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_INPUT,
-    WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
-    WindowFromPoint,
+    GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetCursorPos, GetMessageW, GetWindowRect, HWND_TOP,
+    IsWindow, IsWindowVisible, KillTimer, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetParent,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+    WM_APP, WM_CLOSE, WM_INPUT, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
@@ -20,22 +20,27 @@ use crate::chart::Card;
 use crate::control_bar::Control;
 use crate::fugle::Fugle;
 use crate::holidays;
-use crate::layout::{FreeSpace, Rect, Side};
+use crate::layout::Rect;
 use crate::overlay::{self, CLOSE_VIDEO, OverlayHost, Source, VIDEO_CLICKED};
-use crate::placement::{self, VideoPlace};
+use crate::placement::{self, Place};
 use crate::platform;
 use crate::preview::{self, SourceStatus, WindowSource};
 use crate::quotes::{self, Instrument, MarketProviderStatus};
 use crate::render::{Appearance, Renderer};
 use crate::sessions::{Calendar, Day};
 use crate::taskbar::{self, Taskbar, TaskbarMonitor, Taskbars};
-use crate::tray::{self, MenuChoice, MenuCommand, Submenus, TrayIcon};
+use crate::tray::{self, MenuChoice, MenuCommand, MenuEvent, Submenus, TrayIcon};
 use crate::video::{Video, VideoChoice, VideoCommand, VideoControls, VideoEvent, VideoRequest};
 use crate::watchdog;
-use crate::wheel::Wheel;
+use crate::wheel::{self, Wheel};
 
 pub const CONTROLLER_CLASS: PCWSTR = w!("BarLensController");
 const WIDGET_CLASS: PCWSTR = w!("BarLensWidget");
+/// WS_EX_TRANSPARENT lets clicks through to the taskbar. After a click on the widget itself, a hung
+/// UI thread would block every click on the taskbar.
+const WIDGET_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(
+    WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0,
+);
 
 // Window procedures only post these. Handling them in the message loop keeps all state out of
 // reentrant window procedures, because SetParent and SetWindowPos can dispatch sent messages.
@@ -96,6 +101,7 @@ struct EmbeddedHost {
     taskbar: isize,
     /// What the window shows.
     drawn: Option<(Appearance, Card)>,
+    catches_mouse: bool,
 }
 
 impl EmbeddedHost {
@@ -103,10 +109,8 @@ impl EmbeddedHost {
         let parent = HWND(taskbar as *mut _);
         // SAFETY: The class is registered; `parent` may be stale, in which case SetParent fails.
         unsafe {
-            // WS_EX_TRANSPARENT lets clicks through to the taskbar. After a click on the widget
-            // itself, a hung UI thread would block every click on the taskbar.
             let window = Window(CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                WIDGET_STYLE,
                 WIDGET_CLASS,
                 w!("BarLens"),
                 WS_POPUP,
@@ -139,6 +143,7 @@ impl EmbeddedHost {
                 window,
                 taskbar,
                 drawn: None,
+                catches_mouse: false,
             })
         }
     }
@@ -170,6 +175,21 @@ impl EmbeddedHost {
                 // Something else can cover the taskbar.
                 && GetAncestor(WindowFromPoint(pointer), GA_ROOT).0 as isize == self.taskbar
         }
+    }
+
+    /// Lets the widget get the messages of the mouse instead of the taskbar.
+    fn catch_mouse(&mut self, is_wanted: bool) {
+        if self.catches_mouse == is_wanted {
+            return;
+        }
+        self.catches_mouse = is_wanted;
+        let style = if is_wanted {
+            WIDGET_STYLE & !WS_EX_TRANSPARENT
+        } else {
+            WIDGET_STYLE
+        };
+        // SAFETY: The window belongs to this thread.
+        unsafe { SetWindowLongPtrW(self.window.0, GWL_EXSTYLE, style.0 as isize) };
     }
 
     fn draw_card(&mut self, renderer: &Renderer, appearance: Appearance, card: Card) -> Result<()> {
@@ -221,7 +241,9 @@ struct Application {
     // Declared before the video, whose drop waits for the browser.
     overlay: Option<OverlayHost>,
     video: Option<Video>,
-    video_place: VideoPlace,
+    /// `None` when the user does not want to see the chart.
+    chart_place: Option<Place>,
+    video_place: Place,
     video_area: Option<Rect>,
     is_following: bool,
     /// `None` until the video plays.
@@ -233,40 +255,27 @@ impl Application {
         if let Some(latest) = self.monitor.changes.try_iter().last() {
             self.taskbars = latest;
         }
-        let mut widget_area = None;
-        self.video_area = None;
-        let mut space = self
-            .taskbars
-            .primary
-            .as_ref()
-            .map(|taskbar| FreeSpace::beside_notification_area(&taskbar.geometry));
-        // The video comes first, so the other widget shrinks and hides before it.
-        if self.overlay.is_some()
-            && let Some(taskbar) = &self.taskbars.video
-        {
-            let shared_space = space.as_mut().filter(|_| {
-                matches!(&self.taskbars.primary, Some(primary) if primary.window == taskbar.window)
-            });
-            self.video_area = match (self.video_place.side, shared_space) {
-                (Side::NotificationArea, Some(space)) => space.take_video(),
-                (Side::NotificationArea, None) => {
-                    FreeSpace::beside_notification_area(&taskbar.geometry).take_video()
-                }
-                (Side::Left, space) => {
-                    let area = taskbar.geometry.leftmost_video();
-                    if let (Some(space), Some(area)) = (space, &area) {
-                        space.leave_out(area);
-                    }
-                    area
-                }
-            };
-            println!("video at {:?}", self.video_area);
+        let video = self.taskbars.video.as_ref();
+        let video = video.filter(|_| self.overlay.is_some());
+        let video_side = self.video_place.side;
+        // The video comes first, so the chart shrinks and hides before it.
+        let video_area = video.and_then(|taskbar| taskbar.geometry.place_video(video_side));
+        if video.is_some() {
+            println!("video at {video_area:?}");
         }
-        if let Some(space) = &mut space {
-            widget_area = space.take_widget();
-        }
+        let chart = self.taskbars.chart.as_ref().zip(self.chart_place.as_ref());
+        let chart_area = chart.and_then(|(taskbar, place)| {
+            let mut geometry = taskbar.geometry.clone();
+            if let (Some(video), Some(area)) = (video, video_area)
+                && video.window == taskbar.window
+            {
+                geometry = geometry.without(area, video_side);
+            }
+            geometry.place_chart(place.side)
+        });
+        self.video_area = video_area;
         self.refresh_overlay();
-        if let Err(error) = self.arrange_widget(widget_area) {
+        if let Err(error) = self.arrange_widget(chart_area) {
             eprintln!("cannot show the widget: {error}");
             self.host = None;
             // The taskbar rejects children while Windows raises it above normal windows, and its
@@ -340,7 +349,13 @@ impl Application {
 
     fn follow_pointer(&mut self) {
         let is_hovered = self.host.as_ref().is_some_and(EmbeddedHost::is_hovered);
-        self.wheel.listen(self.controller, is_hovered);
+        // Then only the window below the pointer hears of the wheel.
+        let is_blocked = is_hovered && platform::is_raw_input_blocked();
+        self.wheel
+            .listen(self.controller, is_hovered && !is_blocked);
+        if let Some(host) = &mut self.host {
+            host.catch_mouse(is_blocked);
+        }
         if let Some(host) = &self.host
             && let Some((appearance, _)) = host.drawn
             && appearance.is_hovered != is_hovered
@@ -350,8 +365,8 @@ impl Application {
     }
 
     /// Goes through the instruments in the order of the menu, and from the last one to the first.
-    fn turn_wheel(&mut self, lparam: LPARAM) {
-        let steps = self.wheel.steps(lparam);
+    fn turn_wheel(&mut self, amount: i32) {
+        let steps = self.wheel.turn(amount);
         // The pointer may have left since the last look.
         if steps == 0 || !self.host.as_ref().is_some_and(EmbeddedHost::is_hovered) {
             return;
@@ -375,11 +390,15 @@ impl Application {
     }
 
     fn arrange_widget(&mut self, area: Option<Rect>) -> Result<()> {
+        if self.chart_place.is_none() {
+            self.host = None;
+            return Ok(());
+        }
         let card = self.card();
-        let (Some(taskbar), Some(area)) = (&self.taskbars.primary, area) else {
+        let (Some(taskbar), Some(area)) = (&self.taskbars.chart, area) else {
             let obstacle = self
                 .taskbars
-                .primary
+                .chart
                 .as_ref()
                 .and_then(|taskbar| taskbar.geometry.last_obstacle());
             println!("widget hidden, last obstacle: {obstacle:?}");
@@ -506,10 +525,8 @@ impl Application {
     /// Replaces the video or the previewed window.
     fn preview_window(&mut self, source: WindowSource) {
         self.stop_video();
-        if self.video_place.monitor.is_some() {
-            // Hides the preview until the other taskbar is measured.
-            self.taskbars.video = None;
-        }
+        // Hides the preview until its taskbar is measured.
+        self.taskbars.video = None;
         match OverlayHost::new(Source::Window(source)) {
             Ok(overlay) => self.overlay = Some(overlay),
             Err(error) => {
@@ -519,22 +536,43 @@ impl Application {
         }
     }
 
-    /// Only something to show is worth the queries for a second taskbar.
+    /// Only something to show is worth the queries for another taskbar.
     fn remeasure(&self) {
         let is_playing = matches!(&self.video, Some(video) if !video.is_stopping());
         let is_needed = is_playing || self.previewed().is_some();
-        let monitor = self.video_place.monitor.clone().filter(|_| is_needed);
+        let video = is_needed.then(|| self.video_place.monitor.clone());
+        let chart = self.chart_place.as_ref().map(|place| place.monitor.clone());
+        let wanted = [chart.clone().or(video.clone()), video.or(chart)].map(Option::flatten);
         // A stopped monitor has already reported its error and hidden the widgets.
-        let _ = self.monitor.remeasure.send(monitor);
+        let _ = self.monitor.remeasure.send(wanted);
     }
 
-    fn place_video(&mut self, place: VideoPlace) {
-        place.save();
+    fn place_video(&mut self, place: Place) {
+        place.save_video();
         if place.monitor != self.video_place.monitor {
             // Hides the video until the other taskbar is measured.
             self.taskbars.video = None;
         }
         self.video_place = place;
+        self.remeasure();
+        self.update();
+    }
+
+    /// Hides the chart for `None`.
+    fn place_chart(&mut self, place: Option<Place>) {
+        Place::save_chart(place.as_ref());
+        let monitor = |place: &Option<Place>| place.as_ref().map(|place| place.monitor.clone());
+        if monitor(&place) != monitor(&self.chart_place) {
+            // Hides the chart until the other taskbar is measured.
+            self.taskbars.chart = None;
+        }
+        self.chart_place = place;
+        self.remeasure();
+        self.update();
+    }
+
+    fn is_widget(&self, window: HWND) -> bool {
+        matches!(&self.host, Some(host) if host.window.0 == window)
     }
 
     fn is_overlay(&self, window: HWND) -> bool {
@@ -593,8 +631,19 @@ impl Application {
     }
 
     /// Follows a choice that leaves the menu open.
-    fn adjust(&mut self, choice: MenuChoice, instruments: &[Instrument]) {
+    fn adjust(
+        &mut self,
+        choice: MenuChoice,
+        places: &[(Place, String)],
+        instruments: &[Instrument],
+    ) {
         match choice {
+            MenuChoice::VideoPlace(index) => self.place_video(places[index].0.clone()),
+            // The item after the places hides the chart.
+            MenuChoice::ChartPlace(index) => {
+                self.place_chart(places.get(index).map(|(place, _)| place.clone()));
+            }
+            MenuChoice::Command(MenuCommand::ToggleAutostart) => self.toggle_autostart(),
             MenuChoice::Instrument(index) => self.show_instrument(&instruments[index]),
             MenuChoice::Command(MenuCommand::VolumeUp) => self.change_volume(VOLUME_STEP),
             MenuChoice::Command(MenuCommand::VolumeDown) => self.change_volume(-VOLUME_STEP),
@@ -625,16 +674,28 @@ impl Application {
             .video
             .as_ref()
             .is_some_and(|video| !video.is_stopping());
-        let mut places = placement::choices(&taskbar::screens());
-        // Without the chosen screen the video is on the primary one.
-        let mut current = self.video_place.clone();
-        if !places.iter().any(|(place, _)| *place == current) {
-            current.monitor = None;
-        }
-        let texts: Vec<_> = places
-            .iter()
-            .map(|(place, text)| (text.clone(), *place == current))
-            .collect();
+        let places = placement::choices(&taskbar::screens());
+        let mark = |current: &Place| {
+            // Without the chosen screen the widget is on the primary one.
+            let is_missing = !places.iter().any(|(place, _)| place == current);
+            let monitor = current.monitor.clone().filter(|_| !is_missing);
+            let current = Place {
+                monitor,
+                ..*current
+            };
+            let marked = places.iter();
+            let marked = marked.map(|(place, text)| (text.clone(), *place == current));
+            marked.collect::<Vec<_>>()
+        };
+        let video_places = mark(&self.video_place);
+        let mut chart_places = match &self.chart_place {
+            Some(place) => mark(place),
+            None => places
+                .iter()
+                .map(|(_, text)| (text.clone(), false))
+                .collect(),
+        };
+        chart_places.push(("不顯示".into(), self.chart_place.is_none()));
         let mut sources = preview::sources();
         let windows: Vec<_> = sources
             .iter()
@@ -644,7 +705,8 @@ impl Application {
         let instruments = self.fugle.instruments();
         let shown = self.shown_instrument();
         let submenus = Submenus {
-            places: texts,
+            video_places,
+            chart_places,
             windows,
             instruments: instruments
                 .iter()
@@ -658,27 +720,24 @@ impl Application {
             self.controls,
             &submenus,
             self.previewed().is_some(),
-            &mut |choice| self.adjust(choice, &instruments),
+            &mut |event| match event {
+                MenuEvent::Adjustment(choice) => self.adjust(choice, &places, &instruments),
+                MenuEvent::Message(TASKBAR_CHANGED | SETTINGS_CHANGED) => self.update(),
+                MenuEvent::Message(_) => {}
+            },
         )
         .unwrap_or_else(|error| {
             eprintln!("cannot show the menu: {error}");
             None
         });
         let command = match choice {
-            Some(
-                choice @ (MenuChoice::Instrument(_)
-                | MenuChoice::Command(MenuCommand::VolumeUp | MenuCommand::VolumeDown)),
-            ) => {
-                self.adjust(choice, &instruments);
-                None
-            }
             Some(MenuChoice::Command(command)) => Some(command),
-            Some(MenuChoice::Place(index)) => {
-                self.place_video(places.swap_remove(index).0);
-                None
-            }
             Some(MenuChoice::Window(index)) => {
                 self.preview_window(sources.swap_remove(index).0);
+                None
+            }
+            Some(choice) => {
+                self.adjust(choice, &places, &instruments);
                 None
             }
             None => None,
@@ -695,9 +754,13 @@ impl Application {
             Some(MenuCommand::SetUpBrowser) => self.play_video(VideoChoice::SetUp),
             Some(MenuCommand::SetWatchlist) => self.fugle.show_watchlist_window(),
             Some(MenuCommand::SetKey) => self.fugle.show_key_window(),
-            Some(MenuCommand::ToggleAutostart) => self.toggle_autostart(),
             Some(MenuCommand::Quit) => return true,
-            Some(MenuCommand::VolumeUp | MenuCommand::VolumeDown) | None => {}
+            Some(
+                command @ (MenuCommand::VolumeUp
+                | MenuCommand::VolumeDown
+                | MenuCommand::ToggleAutostart),
+            ) => self.adjust(MenuChoice::Command(command), &places, &instruments),
+            None => {}
         }
         // Catch up with the messages that were lost while the menu was open.
         self.remeasure();
@@ -774,6 +837,9 @@ unsafe extern "system" fn widget_procedure(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_MOUSEACTIVATE {
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
     // SAFETY: Forwards the unmodified arguments received from the system.
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
@@ -841,7 +907,8 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
         provider: MarketProviderStatus::Unknown,
         video: video.map(|request| Video::play(request, None, controller.0, VIDEO_CHANGED)),
         overlay: None,
-        video_place: VideoPlace::load(),
+        chart_place: Place::load_chart(),
+        video_place: Place::load_video(),
         video_area: None,
         is_following: false,
         controls: None,
@@ -891,9 +958,12 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
             }
             QUOTES_CHANGED if message.hwnd == controller.0 => application.update_quotes(),
             WM_INPUT if message.hwnd == controller.0 => {
-                application.turn_wheel(message.lParam);
+                application.turn_wheel(wheel::turned(message.lParam).unwrap_or(0));
                 // SAFETY: `message` was filled in by GetMessageW. Windows frees the input there.
                 unsafe { DispatchMessageW(&message) };
+            }
+            WM_MOUSEWHEEL if application.is_widget(message.hwnd) => {
+                application.turn_wheel(i32::from((message.wParam.0 >> 16) as i16));
             }
             VIDEO_CHANGED if message.hwnd == controller.0 => application.update_video(),
             VIDEO_CLICKED | CLOSE_VIDEO | WM_TIMER if application.is_overlay(message.hwnd) => {

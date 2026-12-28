@@ -1,13 +1,19 @@
+use std::sync::OnceLock;
+
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_SUCCESS, HANDLE, HWND, WAIT_ABANDONED, WAIT_OBJECT_0,
 };
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW, RegSetKeyValueW,
 };
-use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    WaitForSingleObject,
+};
 use windows::Win32::UI::HiDpi::{
     AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_SYSTEM_AWARE,
@@ -15,10 +21,11 @@ use windows::Win32::UI::HiDpi::{
     GetThreadDpiAwarenessContext, GetWindowDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GetSystemMetrics, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW,
-    MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MessageBoxW, SYSTEM_METRICS_INDEX,
+    DestroyIcon, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, HICON,
+    IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND,
+    MessageBoxW, SYSTEM_METRICS_INDEX,
 };
-use windows::core::{HSTRING, PCSTR, PCWSTR, Result, w};
+use windows::core::{HSTRING, Owned, PCSTR, PCWSTR, Result, w};
 
 /// `Local` limits it to the session of the user.
 const INSTANCE_NAME: PCWSTR = w!(r"Local\BarLensInstance");
@@ -219,4 +226,33 @@ pub fn set_menu_theme(is_light: bool) {
             std::mem::transmute::<Unnamed, FlushMenuThemes>(flush)();
         }
     }
+}
+
+/// Whether Windows keeps the raw input of the mouse from BarLens, because the window in front
+/// belongs to a program with administrator rights that BarLens does not have.
+pub fn is_raw_input_blocked() -> bool {
+    static IS_ELEVATED: OnceLock<bool> = OnceLock::new();
+    let mut process = 0;
+    // SAFETY: `process` is a valid output pointer. A missing window only leaves it at zero.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut process)) };
+    process != 0
+        && !IS_ELEVATED.get_or_init(|| is_elevated(std::process::id()).unwrap_or(false))
+        // Windows does not even let BarLens ask about some protected programs.
+        && is_elevated(process).unwrap_or(true)
+}
+
+fn is_elevated(process: u32) -> Result<bool> {
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut size = size_of::<TOKEN_ELEVATION>() as u32;
+    // SAFETY: Both handles are owned and closed once. The size is that of the output.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process)?;
+        let process = Owned::new(process);
+        let mut token = HANDLE::default();
+        OpenProcessToken(*process, TOKEN_QUERY, &mut token)?;
+        let token = Owned::new(token);
+        let output = Some((&raw mut elevation).cast());
+        GetTokenInformation(*token, TokenElevation, output, size, &mut size)?;
+    }
+    Ok(elevation.TokenIsElevated != 0)
 }

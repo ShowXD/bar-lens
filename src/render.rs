@@ -188,7 +188,11 @@ impl Renderer {
             target.BindDC(canvas.dc, &bounds)?;
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             target.BeginDraw();
-            target.Clear(Some(&D2D1_COLOR_F::default()));
+            // Windows sends the mouse through pixels without any color. See `catch_mouse`.
+            target.Clear(Some(&D2D1_COLOR_F {
+                a: 1.0 / 255.0,
+                ..Default::default()
+            }));
             let drawn = self.draw_card(&target, appearance, card);
             // Has to follow BeginDraw in any case.
             target.EndDraw(None, None)?;

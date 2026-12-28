@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
@@ -43,13 +44,16 @@ pub struct Taskbar {
     pub geometry: TaskbarGeometry,
 }
 
-/// What the widgets need. `None` stands for a taskbar whose geometry is not reliable.
+/// Where the widgets go. `None` stands for a taskbar whose geometry is not reliable.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Taskbars {
-    pub primary: Option<Taskbar>,
-    /// The one for the video: the primary one, unless the user chose another screen that exists.
+    pub chart: Option<Taskbar>,
     pub video: Option<Taskbar>,
 }
+
+/// The monitors for the chart and for the video. `None` is the primary one, which also stands in
+/// for a monitor that does not exist.
+pub type WantedMonitors = [Option<String>; 2];
 
 /// A screen with a taskbar.
 pub struct Screen {
@@ -59,8 +63,8 @@ pub struct Screen {
 }
 
 pub struct TaskbarMonitor {
-    /// Measures again, together with the taskbar on this monitor.
-    pub remeasure: Sender<Option<String>>,
+    /// Measures again, from now on the taskbars on these monitors.
+    pub remeasure: Sender<WantedMonitors>,
     pub changes: Receiver<Taskbars>,
 }
 
@@ -118,37 +122,34 @@ pub fn notify(controller: isize, message: u32) {
 fn run(
     controller: isize,
     message: u32,
-    remeasure_requests: &Receiver<Option<String>>,
+    remeasure_requests: &Receiver<WantedMonitors>,
     changes: &Sender<Taskbars>,
 ) -> Result<()> {
     let _apartment = ComApartment::enter()?;
     // Dropped before `_apartment`.
     let ruler = Ruler::new()?;
-    let mut primary = Observer::default();
-    let mut secondary = Observer::default();
-    let mut wanted_monitor: Option<String> = None;
+    let mut observers: HashMap<Option<isize>, Observer> = HashMap::new();
+    let mut wanted_monitors = WantedMonitors::default();
     let mut last_reported = None;
     loop {
         // SAFETY: Takes static strings.
-        let primary_window = unsafe { FindWindowW(PRIMARY_CLASS, None) }.ok();
-        primary.observe(primary_window, &ruler);
-        let secondary_window = wanted_monitor.as_ref().and_then(|wanted| {
-            secondary_taskbars()
-                .find(|window| monitor_name(*window).is_ok_and(|name| name == *wanted))
+        let primary = unsafe { FindWindowW(PRIMARY_CLASS, None) }.ok();
+        let windows = wanted_monitors.each_ref().map(|wanted| {
+            let chosen = wanted.as_ref().and_then(|wanted| {
+                secondary_taskbars()
+                    .find(|window| monitor_name(*window).is_ok_and(|name| name == *wanted))
+            });
+            chosen.or(primary).map(|window| window.0 as isize)
         });
-        if secondary_window.is_some() {
-            secondary.observe(secondary_window, &ruler);
-        } else {
-            secondary = Observer::default();
+        observers.retain(|window, _| windows.contains(window));
+        for window in windows {
+            observers.entry(window).or_default();
         }
-        let video = match secondary_window {
-            Some(_) => &secondary,
-            None => &primary,
-        };
-        let current = Taskbars {
-            primary: primary.measured.clone(),
-            video: video.measured.clone(),
-        };
+        for (window, observer) in &mut observers {
+            observer.observe(window.map(|window| HWND(window as _)), &ruler);
+        }
+        let [chart, video] = windows.map(|window| observers[&window].measured.clone());
+        let current = Taskbars { chart, video };
         if last_reported.as_ref() != Some(&current) {
             if changes.send(current.clone()).is_err() {
                 return Ok(());
@@ -158,10 +159,11 @@ fn run(
         }
         match remeasure_requests.recv_timeout(POLL_INTERVAL) {
             Ok(wanted) => {
-                wanted_monitor = wanted;
+                wanted_monitors = wanted;
                 last_reported = None;
-                primary.pending_queries = QUERIES_AFTER_MOVEMENT;
-                secondary.pending_queries = QUERIES_AFTER_MOVEMENT;
+                for observer in observers.values_mut() {
+                    observer.pending_queries = QUERIES_AFTER_MOVEMENT;
+                }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Ok(()),

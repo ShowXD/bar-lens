@@ -135,7 +135,7 @@ BarLens 啟動時會以 `--watch` 帶起另一個 BarLens 程序，每 0.5 秒�
 
 ### 掛載順序
 
-1. 建立視窗時帶 `WS_EX_NOACTIVATE`、`WS_EX_TOOLWINDOW`、`WS_EX_LAYERED`、`WS_EX_TRANSPARENT`。最後一項讓滑鼠穿透到工作列，避免 UI thread 卡住時連帶卡住工作列的點擊；因此 Embedded Host 的元件目前不能接收點擊。滾輪改用 Raw Input（`src/wheel.rs`）：只在游標停在元件上時以 `RIDEV_INPUTSINK` 監聽，離開就取消，因為監聽時每次移動滑鼠都會產生訊息。它只接收而不攔截，不像 `WH_MOUSE_LL` 掛鉤會在程式卡住時拖慢滑鼠；滾輪訊息仍會傳給工作列。
+1. 建立視窗時帶 `WS_EX_NOACTIVATE`、`WS_EX_TOOLWINDOW`、`WS_EX_LAYERED`、`WS_EX_TRANSPARENT`。最後一項讓滑鼠穿透到工作列，避免 UI thread 卡住時連帶卡住工作列的點擊；因此 Embedded Host 的元件目前不能接收點擊。滾輪改用 Raw Input（`src/wheel.rs`）：只在游標停在元件上時以 `RIDEV_INPUTSINK` 監聽，離開就取消，因為監聽時每次移動滑鼠都會產生訊息。它只接收而不攔截，不像 `WH_MOUSE_LL` 掛鉤會在程式卡住時拖慢滑鼠；滾輪訊息仍會傳給工作列。前景是系統管理員權限的程式（例如工作管理員）時，滾輪無法切換商品；原因推測是 Windows 不把 Raw Input 傳給權限較低的 BarLens `[推論]`。這時只要游標停在元件上，就暫時移除 `WS_EX_TRANSPARENT`，直接接收 `WM_MOUSEWHEEL`；期間在元件上的點擊不會傳到工作列，UI thread 卡住時由 watchdog 處理。
 2. 呼叫 `SetParent` 前先清除 `WS_POPUP` 並設定 `WS_CHILD`，因為 `SetParent` 不會自行修改這兩個樣式。`[文件]` [SetParent](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setparent)
 3. 呼叫後以 `GetParent` 確認結果。原父視窗是桌面時，`SetParent` 的回傳值不能單獨用來判斷成敗 `[推論]`。
 
@@ -173,7 +173,8 @@ E1 的觀察 `[實測]`：
 - UI Automation 的類別名稱（例如 `Taskbar.TaskListButtonAutomationPeer`）未公開，可能隨版本改變。
 - UI Automation 樹中，容器的類型是 `Pane`，按鈕則不是 `[實測]`。因此所有非 `Pane` 元素都視為障礙物，不認識的元素只會讓元件縮小或隱藏。
 - 每秒執行 UI Automation 查詢，會讓 Explorer 的 CPU 從約 0.4% 升到 2.1% `[實測]`。所以平時只用 Win32 檢查開始按鈕與通知區，移動時或每 5 秒才查詢。
-- 副工作列的右側界線取自類別以 `SystemTray.` 開頭的元素。這個名稱未公開；若改變，時鐘會被當成障礙物，影片會隱藏而不是蓋住它 `[推論]`。只有影片播放中且選了副螢幕時才查詢該工作列。
+- 副工作列的右側界線取自類別以 `SystemTray.` 開頭的元素。這個名稱未公開；若改變，時鐘會被當成障礙物，影片會隱藏而不是蓋住它 `[推論]`。只查詢走勢圖與影片目前使用的工作列。
+- 走勢圖可以用 `SetParent` 嵌入 `Shell_SecondaryTrayWnd` `[實測]`（build 26300.10251，E1，2026-12-28，左右兩個副螢幕）。
 - 影片位置存在 `HKEY_CURRENT_USER\Software\BarLens` 的 `VideoPlace`。螢幕以 Windows 的裝置介面名稱識別，不用會重新編號的 `DISPLAY1`。
 - 安全條件是「不重疊任何已知按鈕」。無法確認時就隱藏元件。
 

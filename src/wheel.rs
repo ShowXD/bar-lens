@@ -37,13 +37,8 @@ impl Wheel {
         }
     }
 
-    /// How many instruments to go forward, given the `lparam` of `WM_INPUT`.
-    pub fn steps(&mut self, lparam: LPARAM) -> isize {
-        self.turn(turned(lparam).unwrap_or(0))
-    }
-
-    /// Turning the wheel towards the user is negative, and goes forward like in a list.
-    fn turn(&mut self, amount: i32) -> isize {
+    /// How many instruments to go forward. Turning the wheel towards the user is negative, and goes forward like in a list.
+    pub fn turn(&mut self, amount: i32) -> isize {
         self.rest += amount;
         let notches = self.rest / NOTCH;
         self.rest %= NOTCH;
@@ -68,8 +63,8 @@ fn register(window: HWND, is_wanted: bool) -> Result<()> {
     unsafe { RegisterRawInputDevices(&[mouse], size_of::<RAWINPUTDEVICE>() as u32) }
 }
 
-/// `None` for everything but the vertical wheel.
-fn turned(lparam: LPARAM) -> Option<i32> {
+/// The amount in the `lparam` of `WM_INPUT`, or `None` for everything but the vertical wheel.
+pub fn turned(lparam: LPARAM) -> Option<i32> {
     let mut input = RAWINPUT::default();
     let mut size = size_of::<RAWINPUT>() as u32;
     // SAFETY: `size` is that of `input`. Data of other devices may be longer, which makes the call
