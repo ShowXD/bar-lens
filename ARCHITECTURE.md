@@ -135,7 +135,7 @@ BarLens 啟動時會以 `--watch` 帶起另一個 BarLens 程序，每 0.5 秒�
 
 ### 掛載順序
 
-1. 建立視窗時帶 `WS_EX_NOACTIVATE`、`WS_EX_TOOLWINDOW`、`WS_EX_LAYERED`、`WS_EX_TRANSPARENT`。最後一項讓滑鼠穿透到工作列，避免 UI thread 卡住時連帶卡住工作列的點擊；因此 Embedded Host 的元件目前不能接收點擊。
+1. 建立視窗時帶 `WS_EX_NOACTIVATE`、`WS_EX_TOOLWINDOW`、`WS_EX_LAYERED`、`WS_EX_TRANSPARENT`。最後一項讓滑鼠穿透到工作列，避免 UI thread 卡住時連帶卡住工作列的點擊；因此 Embedded Host 的元件目前不能接收點擊。滾輪改用 Raw Input（`src/wheel.rs`）：只在游標停在元件上時以 `RIDEV_INPUTSINK` 監聽，離開就取消，因為監聽時每次移動滑鼠都會產生訊息。它只接收而不攔截，不像 `WH_MOUSE_LL` 掛鉤會在程式卡住時拖慢滑鼠；滾輪訊息仍會傳給工作列。
 2. 呼叫 `SetParent` 前先清除 `WS_POPUP` 並設定 `WS_CHILD`，因為 `SetParent` 不會自行修改這兩個樣式。`[文件]` [SetParent](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setparent)
 3. 呼叫後以 `GetParent` 確認結果。原父視窗是桌面時，`SetParent` 的回傳值不能單獨用來判斷成敗 `[推論]`。
 
@@ -358,10 +358,11 @@ Provider 介面只輸出正規化資料，不外洩供應商的欄位名稱。�
 
 Provider（`src/fugle.rs`）的做法：
 
-- 一條連線同時訂閱加權與櫃買指數的 `candles` 頻道，切換商品不需重新訂閱。歷史 K 線與參考價用 REST 的 `candles` 與 `ticker` 取得。
-- 參考價只在日期與顯示的時段相同時使用。
+- 一條連線同時訂閱加權指數與最多 4 檔自選股票的 `candles` 頻道，用滿免費方案的 5 個訂閱，切換商品不需重新訂閱。歷史 K 線用 REST 的 `candles` 取得，名稱與參考價用 `ticker` 取得。更改自選股票時重新連線。
+- 先查 `ticker` 再訂閱。股票的 `ticker` 回報 404 時視為沒有這個代號，不訂閱，避免錯誤代號中斷其他商品 `[推論]`；下次連線會重新查詢。
+- 股票的參考價使用 `referencePrice`，沒有時才用 `previousClose`；指數只有 `previousClose`。參考價只在日期與顯示的時段相同時使用。
 - 重連間隔由 5 秒倍增到 300 秒，超過速率或連線數限制時至少 60 秒。金鑰無效或方案不支援時不重試，等使用者更換金鑰。
-- 最後一根 K 線開始後超過 150 秒，就視為過期；收盤後則與收盤時間比較。這個門檻是推論 `[推論]`。
+- 加權指數的最後一根 K 線開始後超過 150 秒，就視為過期；收盤後則與收盤時間比較。這個門檻是推論 `[推論]`。股票可能好幾分鐘沒有成交，因此只在連線中斷時視為過期。
 - 75 秒沒有任何訊息就重連。WinHTTP 的接收逾時選項對 WebSocket 無效 `[實測]`（build 26300.10251，2026-12-28），所以由程式計算。
 - 金鑰存在 Windows 認證管理員的 `BarLens/Fugle`，只放進 WebSocket 驗證訊息與 `X-API-KEY` 標頭。
 

@@ -1,6 +1,7 @@
-//! Quotes of the Taiwan indexes from Fugle, with the user's own key. See ARCHITECTURE.md for the
+//! Quotes of the weighted index and of stocks from Fugle, with the user's own key. See ARCHITECTURE.md for the
 //! limits and the terms.
 
+use std::borrow::Cow;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -13,19 +14,21 @@ use windows::core::{Error, HSTRING, Result, h};
 use crate::http::{self, WebSocket};
 use crate::key;
 use crate::quotes::{
-    Candle, ConnectionStatus, Instrument, MarketDataFreshness, MarketProviderStatus, Quotes,
+    Candle, ConnectionStatus, Instrument, MarketDataFreshness, MarketProviderStatus, Quotes, TAIEX,
+    TXF,
 };
-use crate::sessions::{Day, Session};
+use crate::sessions::{Day, Market, Session};
+use crate::watchlist;
 
 const SERVER: &str = "api.fugle.tw";
 const STREAM_PATH: &str = "/marketdata/v1.0/stock/streaming";
 const REST_PATH: &str = "/marketdata/v1.0/stock/intraday";
-/// The identifiers of the instruments and what Fugle calls them.
-const SYMBOLS: [(&str, &str); 2] = [("TAIEX", "IX0001"), ("TPEX", "IX0043")];
+/// What Fugle calls the weighted index.
+const TAIEX_SYMBOL: &str = "IX0001";
 
 /// Fugle sends a heartbeat every 30 seconds.
 const LONGEST_SILENCE: Duration = Duration::from_secs(75);
-/// How often to look for a changed key while nothing arrives.
+/// How often to look for changed settings while nothing arrives.
 const KEY_INTERVAL: Duration = Duration::from_secs(1);
 /// Fugle allows only one connection, so the old one should be gone before the next one.
 const LONGEST_CLOSING: Duration = Duration::from_secs(2);
@@ -33,7 +36,7 @@ const FIRST_DELAY_SECONDS: u64 = 5;
 const LONGEST_DELAY_SECONDS: u64 = 300;
 /// The limits of Fugle count per minute.
 const LIMITED_DELAY_SECONDS: u64 = 60;
-/// The indexes change every few seconds. A candle carries the time at which its minute began.
+/// The index changes every few seconds. A candle carries the time at which its minute began.
 const STALE_AFTER_SECONDS: i64 = 150;
 
 const NOT_FOUND: u32 = 404;
@@ -84,9 +87,21 @@ impl Failure {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Name {
+    #[default]
+    Unknown,
+    Known(String),
+    /// Fugle does not know the symbol.
+    NotFound,
+}
+
 /// The latest trading day of one instrument.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Series {
+    /// What Fugle calls the instrument.
+    symbol: String,
+    name: Name,
     day: Option<Day>,
     /// Sorted by time, one per minute.
     candles: Vec<Candle>,
@@ -94,6 +109,34 @@ struct Series {
 }
 
 impl Series {
+    fn new(symbol: &str) -> Self {
+        Self {
+            symbol: symbol.into(),
+            ..Default::default()
+        }
+    }
+
+    fn is_index(&self) -> bool {
+        self.symbol == TAIEX_SYMBOL
+    }
+
+    fn instrument(&self) -> Instrument {
+        if self.is_index() {
+            return TAIEX;
+        }
+        let code = &self.symbol;
+        Instrument {
+            id: Cow::Owned(code.clone()),
+            name: Cow::Owned(match &self.name {
+                Name::Unknown => code.clone(),
+                Name::Known(name) => name.clone(),
+                Name::NotFound => format!("{code} 找不到"),
+            }),
+            market: Market::Spot,
+            decimals: 2,
+        }
+    }
+
     /// Adds what was traded just now. Returns whether that began another minute.
     fn add(&mut self, candle: Candle) -> bool {
         let day = Day::at(candle.time);
@@ -143,12 +186,16 @@ impl Series {
                 .collect()
         });
         let day = session.map(|session| Day::at(session.start));
-        let freshness = match (candles.last(), session) {
-            (Some(last), Some(session))
-                if now.min(session.end) - last.time <= STALE_AFTER_SECONDS =>
-            {
-                MarketDataFreshness::Fresh
+        let is_recent = |last: &Candle, session: &Session| {
+            if self.is_index() {
+                now.min(session.end) - last.time <= STALE_AFTER_SECONDS
+            } else {
+                // Nobody may trade a stock for minutes. Its last price is still the current one.
+                state.connection == ConnectionStatus::Connected
             }
+        };
+        let freshness = match (candles.last(), session) {
+            (Some(last), Some(session)) if is_recent(last, session) => MarketDataFreshness::Fresh,
             (Some(_), _) => MarketDataFreshness::Stale,
             (None, _) => MarketDataFreshness::Missing,
         };
@@ -171,14 +218,30 @@ struct State {
     has_key: bool,
     connection: ConnectionStatus,
     provider: MarketProviderStatus,
-    /// In the order of `SYMBOLS`.
-    series: [Series; SYMBOLS.len()],
+    /// The index and the stocks of the user. Empty without a key.
+    series: Vec<Series>,
+}
+
+impl State {
+    /// Keeps what is known about the instruments that stay.
+    fn select(&mut self, stocks: &[String]) {
+        let mut known = std::mem::take(&mut self.series);
+        let symbols = [TAIEX_SYMBOL]
+            .into_iter()
+            .chain(stocks.iter().map(|code| &**code));
+        self.series = symbols
+            .map(|symbol| {
+                let index = known.iter().position(|series| series.symbol == symbol);
+                index.map_or_else(|| Series::new(symbol), |index| known.swap_remove(index))
+            })
+            .collect();
+    }
 }
 
 /// The connection to Fugle, kept up by a thread of its own until the process ends.
 pub struct Fugle {
     state: Arc<Mutex<State>>,
-    key_changes: Sender<()>,
+    changes: Sender<()>,
 }
 
 impl Fugle {
@@ -188,30 +251,44 @@ impl Fugle {
             has_key: false,
             connection: ConnectionStatus::Disconnected,
             provider: MarketProviderStatus::Unknown,
-            series: Default::default(),
+            series: Vec::new(),
         }));
-        let (key_changes, changes) = mpsc::channel();
+        let (change_sender, changes) = mpsc::channel();
         let worker = Worker {
             state: state.clone(),
-            key_changes: changes,
+            changes,
             on_change: Box::new(on_change),
         };
         thread::spawn(move || worker.run());
-        Self { state, key_changes }
+        Self {
+            state,
+            changes: change_sender,
+        }
     }
 
-    /// `None` without a key, or when the free plan does not have the instrument.
+    /// Never empty. Without a key they only have made-up quotes.
+    pub fn instruments(&self) -> Vec<Instrument> {
+        let state = lock(&self.state);
+        if state.has_key {
+            state.series.iter().map(Series::instrument).collect()
+        } else {
+            vec![TAIEX, TXF]
+        }
+    }
+
+    /// `None` without a key, or when the instrument is not among `instruments`.
     pub fn quotes(
         &self,
         instrument: &Instrument,
         session: Option<&Session>,
         now: i64,
     ) -> Option<Quotes> {
-        let index = SYMBOLS.iter().position(|(id, _)| *id == instrument.id)?;
         let state = lock(&self.state);
-        state
-            .has_key
-            .then(|| state.series[index].quotes(session, now, &state))
+        let series = state
+            .series
+            .iter()
+            .find(|series| series.instrument().id == instrument.id)?;
+        Some(series.quotes(session, now, &state))
     }
 
     pub fn provider(&self) -> MarketProviderStatus {
@@ -219,11 +296,20 @@ impl Fugle {
     }
 
     pub fn show_key_window(&self) {
-        let key_changes = self.key_changes.clone();
-        key::show_window(move || {
+        key::show_window(self.reload());
+    }
+
+    pub fn show_watchlist_window(&self) {
+        watchlist::show_window(self.reload());
+    }
+
+    /// Lets the worker begin again with the stored key and stocks.
+    fn reload(&self) -> impl FnOnce() + Send + 'static {
+        let changes = self.changes.clone();
+        move || {
             // Fails only when the worker is gone, together with the process.
-            let _ = key_changes.send(());
-        });
+            let _ = changes.send(());
+        }
     }
 }
 
@@ -234,7 +320,8 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 
 struct Worker {
     state: Arc<Mutex<State>>,
-    key_changes: Receiver<()>,
+    /// Of the key or of the stocks.
+    changes: Receiver<()>,
     on_change: Box<dyn Fn() + Send>,
 }
 
@@ -245,23 +332,26 @@ impl Worker {
     }
 
     fn run(&self) {
-        // Every round begins with the stored key.
+        // Every round begins with the stored key and stocks.
         loop {
             let key = key::load().unwrap_or_else(|error| {
                 eprintln!("cannot read the key: {error}");
                 None
             });
+            let stocks = watchlist::load();
             self.change(|state| {
                 state.has_key = key.is_some();
                 state.connection = ConnectionStatus::Disconnected;
                 state.provider = MarketProviderStatus::Unknown;
-                if key.is_none() {
-                    state.series = Default::default();
+                if key.is_some() {
+                    state.select(&stocks);
+                } else {
+                    state.series.clear();
                 }
             });
             let is_running = match key {
                 Some(key) => self.keep_connected(&key),
-                None => self.key_changes.recv().is_ok(),
+                None => self.changes.recv().is_ok(),
             };
             if !is_running {
                 return;
@@ -269,7 +359,7 @@ impl Worker {
         }
     }
 
-    /// Returns when the key changed, or `false` when nobody needs quotes any more.
+    /// Returns when the settings changed, or `false` when nobody needs quotes any more.
     fn keep_connected(&self, key: &str) -> bool {
         let mut failures = 0;
         let mut attempt = ConnectionStatus::Connecting;
@@ -292,9 +382,9 @@ impl Worker {
             });
             println!("Fugle: {failure:?}, next attempt after {delay:?}");
             let change = match delay {
-                Some(delay) => self.key_changes.recv_timeout(delay),
+                Some(delay) => self.changes.recv_timeout(delay),
                 None => self
-                    .key_changes
+                    .changes
                     .recv()
                     .map_err(|_| RecvTimeoutError::Disconnected),
             };
@@ -342,7 +432,7 @@ impl Worker {
             r#"{{"event":"auth","data":{{"apikey":"{key}"}}}}"#
         ))?;
         loop {
-            match self.key_changes.try_recv() {
+            match self.changes.try_recv() {
                 Ok(()) | Err(TryRecvError::Disconnected) => return Ok(()),
                 Err(TryRecvError::Empty) => {}
             }
@@ -354,24 +444,32 @@ impl Worker {
             last_message = Instant::now();
             match parse_message(&message)? {
                 Message::Authenticated => {
-                    for (_, symbol) in SYMBOLS {
-                        socket.send(&format!(
-                            r#"{{"event":"subscribe","data":{{"channel":"candles","symbol":"{symbol}"}}}}"#
-                        ))?;
-                    }
                     self.change(|state| {
                         state.connection = ConnectionStatus::Connected;
                         state.provider = MarketProviderStatus::Available;
                     });
-                    // Live candles wait in the channel meanwhile, so nothing gets lost in between.
-                    for index in 0..SYMBOLS.len() {
+                    let count = lock(&self.state).series.len();
+                    for index in 0..count {
+                        // A wrong code must not end the subscriptions of the others.
+                        if !self.load_ticker(key, index)? {
+                            continue;
+                        }
+                        let symbol = self.symbol(index);
+                        socket.send(&format!(
+                            r#"{{"event":"subscribe","data":{{"channel":"candles","symbol":"{symbol}"}}}}"#
+                        ))?;
+                        // Live candles wait in the channel meanwhile, so nothing gets lost.
                         self.load_history(key, index)?;
                     }
                     *failures = 0;
                     println!("Fugle: connected");
                 }
                 Message::Candle(symbol, candle) => {
-                    let Some(index) = SYMBOLS.iter().position(|(_, known)| *known == symbol) else {
+                    let index = lock(&self.state)
+                        .series
+                        .iter()
+                        .position(|series| series.symbol == symbol);
+                    let Some(index) = index else {
                         continue;
                     };
                     let mut needs_history = false;
@@ -383,6 +481,7 @@ impl Worker {
                         needs_history = is_new_minute && reference_day != series.day;
                     });
                     if needs_history {
+                        self.load_ticker(key, index)?;
                         self.load_history(key, index)?;
                     }
                 }
@@ -392,32 +491,47 @@ impl Worker {
         }
     }
 
-    fn load_history(&self, key: &str, index: usize) -> std::result::Result<(), Failure> {
-        let symbol = SYMBOLS[index].1;
-        let header = format!("X-API-KEY: {key}");
-        let get = |kind| {
-            let path = format!("{REST_PATH}/{kind}/{symbol}");
-            match http::get(SERVER, &path, Some(&header)) {
-                // Fugle has nothing for a day without trades.
-                Err(error) if http::status_of(&error) == Some(NOT_FOUND) => Ok(None),
-                answer => answer.map(Some),
-            }
-        };
-        let history = get("candles")?
-            .map(|body| parse_history(&body))
-            .transpose()?;
-        let reference = get("ticker")?
-            .map(|body| parse_reference(&body))
-            .transpose()?;
+    fn symbol(&self, index: usize) -> String {
+        lock(&self.state).series[index].symbol.clone()
+    }
+
+    /// `None` when Fugle has nothing, for example for a day without trades.
+    fn get(
+        &self,
+        key: &str,
+        kind: &str,
+        index: usize,
+    ) -> std::result::Result<Option<Vec<u8>>, Failure> {
+        let path = format!("{REST_PATH}/{kind}/{}", self.symbol(index));
+        match http::get(SERVER, &path, Some(&format!("X-API-KEY: {key}"))) {
+            Err(error) if http::status_of(&error) == Some(NOT_FOUND) => Ok(None),
+            answer => Ok(Some(answer?)),
+        }
+    }
+
+    /// Asks for the name and the reference. Returns `false` when there is no such stock.
+    fn load_ticker(&self, key: &str, index: usize) -> std::result::Result<bool, Failure> {
+        let ticker = self.get(key, "ticker", index)?;
+        let ticker = ticker.map(|body| parse_ticker(&body)).transpose()?;
+        let mut is_found = true;
         self.change(|state| {
             let series = &mut state.series[index];
-            if let Some((day, candles)) = history {
-                series.add_history(day, candles);
-            }
-            if let Some(reference) = reference {
+            if let Some(Ticker { name, reference }) = ticker {
+                series.name = name.map_or(Name::Unknown, Name::Known);
                 series.reference = reference;
+            } else if !series.is_index() {
+                series.name = Name::NotFound;
+                is_found = false;
             }
         });
+        Ok(is_found)
+    }
+
+    fn load_history(&self, key: &str, index: usize) -> std::result::Result<(), Failure> {
+        if let Some(body) = self.get(key, "candles", index)? {
+            let (day, candles) = parse_history(&body)?;
+            self.change(|state| state.series[index].add_history(day, candles));
+        }
         Ok(())
     }
 }
@@ -485,14 +599,27 @@ fn parse_history(body: &[u8]) -> Result<(Day, Vec<Candle>)> {
     Ok((day_of(&history)?, candles.collect::<Result<_>>()?))
 }
 
-/// The previous close and the day it is meant for. Indexes have no other reference.
-fn parse_reference(body: &[u8]) -> Result<Option<(Day, f64)>> {
+#[derive(Debug, PartialEq)]
+struct Ticker {
+    name: Option<String>,
+    /// With the day it is meant for.
+    reference: Option<(Day, f64)>,
+}
+
+fn parse_ticker(body: &[u8]) -> Result<Ticker> {
     let ticker = parse_object(body)?;
-    if !ticker.HasKey(h!("previousClose"))? {
-        return Ok(None);
-    }
-    let price = ticker.GetNamedNumber(h!("previousClose"))?;
-    Ok((price > 0.0).then_some((day_of(&ticker)?, price)))
+    let price = |name| {
+        let price = ticker.GetNamedNumber(name).ok();
+        price.filter(|price| *price > 0.0)
+    };
+    // The two differ after a dividend, for example. Indexes only have the previous close.
+    let reference = price(h!("referencePrice")).or_else(|| price(h!("previousClose")));
+    let day = day_of(&ticker)?;
+    let name = ticker.GetNamedString(h!("name")).ok();
+    Ok(Ticker {
+        name: name.map(|name| name.to_string_lossy()),
+        reference: reference.map(|price| (day, price)),
+    })
 }
 
 fn day_of(object: &JsonObject) -> Result<Day> {
@@ -548,6 +675,8 @@ mod tests {
 
     fn series(prices: &[(i64, f64)]) -> Series {
         Series {
+            symbol: TAIEX_SYMBOL.into(),
+            name: Name::Unknown,
             day: Some(Day::at(SESSION.start)),
             candles: prices
                 .iter()
@@ -562,7 +691,7 @@ mod tests {
             has_key: true,
             connection: ConnectionStatus::Connected,
             provider: MarketProviderStatus::Available,
-            series: Default::default(),
+            series: Vec::new(),
         }
     }
 
@@ -625,6 +754,35 @@ mod tests {
         let complete = series(&[(270, 100.0)]);
         let later = complete.quotes(Some(&SESSION), SESSION.end + 40_000, &state());
         assert_eq!(later.freshness, MarketDataFreshness::Fresh);
+    }
+
+    #[test]
+    fn a_stock_without_trades_is_only_stale_without_a_connection() {
+        let stock = Series {
+            symbol: "2330".into(),
+            ..series(&[(0, 100.0)])
+        };
+        let mut state = state();
+        let freshness = |state: &State| {
+            let later = SESSION.start + 3600;
+            stock.quotes(Some(&SESSION), later, state).freshness
+        };
+        assert_eq!(freshness(&state), MarketDataFreshness::Fresh);
+        state.connection = ConnectionStatus::Reconnecting;
+        assert_eq!(freshness(&state), MarketDataFreshness::Stale);
+    }
+
+    #[test]
+    fn keeps_the_quotes_of_instruments_that_stay() {
+        let mut state = state();
+        state.select(&["2330".into(), "0050".into()]);
+        state.series[1].name = Name::Known("測試".into());
+        state.series[2].name = Name::NotFound;
+        state.select(&["0050".into(), "2317".into(), "2330".into()]);
+        let instruments: Vec<_> = state.series.iter().map(Series::instrument).collect();
+        let names: Vec<_> = instruments.iter().map(|known| &*known.name).collect();
+        assert_eq!(names, ["加權指數", "0050 找不到", "2317", "測試"]);
+        assert_eq!(instruments[3].id, "2330");
     }
 
     #[test]
@@ -736,9 +894,18 @@ mod tests {
         let (day, candles) = parse_history(history).unwrap();
         assert_eq!(day, Day::at(SESSION.start));
         assert_eq!(candles, [candle(0, 1.0)]);
-        let ticker = br#"{"date":"2026-12-24","previousClose":100.5}"#;
-        assert_eq!(parse_reference(ticker), Ok(Some((day, 100.5))));
-        assert_eq!(parse_reference(br#"{"date":"2026-12-24"}"#), Ok(None));
+        let day = Day::at(SESSION.start);
+        let reference = |prices: &str| {
+            let ticker = format!(r#"{{"date":"2026-12-24","name":"測試"{prices}}}"#);
+            let ticker = parse_ticker(ticker.as_bytes()).unwrap();
+            assert_eq!(ticker.name.as_deref(), Some("測試"));
+            ticker.reference
+        };
+        assert_eq!(reference(""), None);
+        let previous = r#","previousClose":100.5"#;
+        assert_eq!(reference(previous), Some((day, 100.5)));
+        let both = r#","previousClose":100.5,"referencePrice":98"#;
+        assert_eq!(reference(both), Some((day, 98.0)));
         for time in [
             "2026-12-24T09:00:00Z",
             "2026-12-24T24:00:00+08:00",

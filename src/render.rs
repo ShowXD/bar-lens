@@ -250,7 +250,7 @@ impl Renderer {
         };
         let middle = height / 2.0;
         for (text, size, color, top) in [
-            (card.name, 11.0, colors.neutral, middle - TEXT_LINE_HEIGHT),
+            (&card.name, 11.0, colors.neutral, middle - TEXT_LINE_HEIGHT),
             (&second, size, color_of(card.trend), middle),
         ] {
             let area = D2D_RECT_F {
@@ -442,7 +442,7 @@ mod tests {
             trend,
         };
         let open = Card {
-            name: "加權指數",
+            name: "加權指數".into(),
             price: Some("10,084.00".into()),
             change: Some("▲ 0.84%".into()),
             trend: Trend::Up,

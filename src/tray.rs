@@ -45,6 +45,7 @@ pub enum MenuCommand {
     VolumeDown,
     CloseVideo,
     SetUpBrowser,
+    SetWatchlist,
     SetKey,
     Quit,
 }
@@ -466,6 +467,7 @@ pub fn show_menu(
             MF_STRING,
             w!("設定影片瀏覽器(&S)"),
         ),
+        (MenuCommand::SetWatchlist, MF_STRING, w!("設定自選股票(&E)")),
         (MenuCommand::SetKey, MF_STRING, w!("設定 Fugle 金鑰(&K)")),
         (MenuCommand::Quit, MF_STRING, w!("結束 BarLens(&X)")),
     ];
