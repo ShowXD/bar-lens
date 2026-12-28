@@ -1,38 +1,50 @@
-//! Which taskbar shows the video and where, as the user chose it.
+//! Which taskbars show the widgets and where, as the user chose it.
 
 use crate::layout::{Rect, Side};
 use crate::platform;
 use crate::taskbar::Screen;
 
-/// Both parts live in one text, so that they cannot get out of step.
-const SETTING: &str = "VideoPlace";
+const VIDEO_SETTING: &str = "VideoPlace";
+const CHART_SETTING: &str = "ChartPlace";
+/// Stored instead of the place of the chart.
+const HIDDEN: &str = "hidden";
 const SEPARATOR: char = '|';
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VideoPlace {
+pub struct Place {
     /// The name that Windows gives the monitor, or `None` for whichever is the primary one.
     pub monitor: Option<String>,
     pub side: Side,
 }
 
-impl VideoPlace {
+impl Place {
     const DEFAULT: Self = Self {
         monitor: None,
         side: Side::NotificationArea,
     };
 
-    pub fn load() -> Self {
-        platform::read_setting(SETTING)
+    pub fn load_video() -> Self {
+        platform::read_setting(VIDEO_SETTING)
             .and_then(|text| Self::parse(&text))
             .unwrap_or(Self::DEFAULT)
     }
 
-    pub fn save(&self) {
-        if let Err(error) = platform::write_setting(SETTING, &self.to_text()) {
-            eprintln!("cannot save the place of the video: {error}");
-        }
+    pub fn save_video(&self) {
+        save(VIDEO_SETTING, &self.to_text());
     }
 
+    /// `None` when the user does not want to see the chart.
+    pub fn load_chart() -> Option<Self> {
+        let text = platform::read_setting(CHART_SETTING).unwrap_or_default();
+        (text != HIDDEN).then(|| Self::parse(&text).unwrap_or(Self::DEFAULT))
+    }
+
+    pub fn save_chart(place: Option<&Self>) {
+        let text = place.map_or_else(|| HIDDEN.into(), Self::to_text);
+        save(CHART_SETTING, &text);
+    }
+
+    /// Both parts live in one text, so that they cannot get out of step.
     fn to_text(&self) -> String {
         let side = match self.side {
             Side::NotificationArea => "right",
@@ -55,8 +67,14 @@ impl VideoPlace {
     }
 }
 
+fn save(setting: &str, text: &str) {
+    if let Err(error) = platform::write_setting(setting, text) {
+        eprintln!("cannot save the setting {setting}: {error}");
+    }
+}
+
 /// Every place on these screens with its text for the menu. The primary screen comes first.
-pub fn choices(screens: &[Screen]) -> Vec<(VideoPlace, String)> {
+pub fn choices(screens: &[Screen]) -> Vec<(Place, String)> {
     let Some(primary) = screens.iter().find(|screen| screen.is_primary) else {
         return Vec::new();
     };
@@ -84,14 +102,14 @@ pub fn choices(screens: &[Screen]) -> Vec<(VideoPlace, String)> {
     choices
 }
 
-fn both_sides(monitor: Option<&str>, name: &str, neighbor: &str) -> [(VideoPlace, String); 2] {
+fn both_sides(monitor: Option<&str>, name: &str, neighbor: &str) -> [(Place, String); 2] {
     [
         (Side::NotificationArea, format!("{name}：{neighbor}左側")),
         (Side::Left, format!("{name}：最左邊")),
     ]
     .map(|(side, text)| {
         let monitor = monitor.map(Into::into);
-        (VideoPlace { monitor, side }, text)
+        (Place { monitor, side }, text)
     })
 }
 
@@ -133,12 +151,12 @@ mod tests {
         for monitor in [None, Some(r"\\?\DISPLAY#ABC1234#5&1&0&UID1#{guid}".into())] {
             for side in [Side::NotificationArea, Side::Left] {
                 let monitor = monitor.clone();
-                let place = VideoPlace { monitor, side };
-                assert_eq!(VideoPlace::parse(&place.to_text()), Some(place));
+                let place = Place { monitor, side };
+                assert_eq!(Place::parse(&place.to_text()), Some(place));
             }
         }
-        assert_eq!(VideoPlace::parse("middle|"), None);
-        assert_eq!(VideoPlace::parse(""), None);
+        assert_eq!(Place::parse("middle|"), None);
+        assert_eq!(Place::parse(""), None);
     }
 
     #[test]

@@ -20,9 +20,9 @@ use crate::chart::Card;
 use crate::control_bar::Control;
 use crate::fugle::Fugle;
 use crate::holidays;
-use crate::layout::{FreeSpace, Rect, Side};
+use crate::layout::Rect;
 use crate::overlay::{self, CLOSE_VIDEO, OverlayHost, Source, VIDEO_CLICKED};
-use crate::placement::{self, VideoPlace};
+use crate::placement::{self, Place};
 use crate::platform;
 use crate::preview::{self, SourceStatus, WindowSource};
 use crate::quotes::{self, Instrument, MarketProviderStatus};
@@ -221,7 +221,9 @@ struct Application {
     // Declared before the video, whose drop waits for the browser.
     overlay: Option<OverlayHost>,
     video: Option<Video>,
-    video_place: VideoPlace,
+    /// `None` when the user does not want to see the chart.
+    chart_place: Option<Place>,
+    video_place: Place,
     video_area: Option<Rect>,
     is_following: bool,
     /// `None` until the video plays.
@@ -233,40 +235,27 @@ impl Application {
         if let Some(latest) = self.monitor.changes.try_iter().last() {
             self.taskbars = latest;
         }
-        let mut widget_area = None;
-        self.video_area = None;
-        let mut space = self
-            .taskbars
-            .primary
-            .as_ref()
-            .map(|taskbar| FreeSpace::beside_notification_area(&taskbar.geometry));
-        // The video comes first, so the other widget shrinks and hides before it.
-        if self.overlay.is_some()
-            && let Some(taskbar) = &self.taskbars.video
-        {
-            let shared_space = space.as_mut().filter(|_| {
-                matches!(&self.taskbars.primary, Some(primary) if primary.window == taskbar.window)
-            });
-            self.video_area = match (self.video_place.side, shared_space) {
-                (Side::NotificationArea, Some(space)) => space.take_video(),
-                (Side::NotificationArea, None) => {
-                    FreeSpace::beside_notification_area(&taskbar.geometry).take_video()
-                }
-                (Side::Left, space) => {
-                    let area = taskbar.geometry.leftmost_video();
-                    if let (Some(space), Some(area)) = (space, &area) {
-                        space.leave_out(area);
-                    }
-                    area
-                }
-            };
-            println!("video at {:?}", self.video_area);
+        let video = self.taskbars.video.as_ref();
+        let video = video.filter(|_| self.overlay.is_some());
+        let video_side = self.video_place.side;
+        // The video comes first, so the chart shrinks and hides before it.
+        let video_area = video.and_then(|taskbar| taskbar.geometry.place_video(video_side));
+        if video.is_some() {
+            println!("video at {video_area:?}");
         }
-        if let Some(space) = &mut space {
-            widget_area = space.take_widget();
-        }
+        let chart = self.taskbars.chart.as_ref().zip(self.chart_place.as_ref());
+        let chart_area = chart.and_then(|(taskbar, place)| {
+            let mut geometry = taskbar.geometry.clone();
+            if let (Some(video), Some(area)) = (video, video_area)
+                && video.window == taskbar.window
+            {
+                geometry = geometry.without(area, video_side);
+            }
+            geometry.place_chart(place.side)
+        });
+        self.video_area = video_area;
         self.refresh_overlay();
-        if let Err(error) = self.arrange_widget(widget_area) {
+        if let Err(error) = self.arrange_widget(chart_area) {
             eprintln!("cannot show the widget: {error}");
             self.host = None;
             // The taskbar rejects children while Windows raises it above normal windows, and its
@@ -375,11 +364,15 @@ impl Application {
     }
 
     fn arrange_widget(&mut self, area: Option<Rect>) -> Result<()> {
+        if self.chart_place.is_none() {
+            self.host = None;
+            return Ok(());
+        }
         let card = self.card();
-        let (Some(taskbar), Some(area)) = (&self.taskbars.primary, area) else {
+        let (Some(taskbar), Some(area)) = (&self.taskbars.chart, area) else {
             let obstacle = self
                 .taskbars
-                .primary
+                .chart
                 .as_ref()
                 .and_then(|taskbar| taskbar.geometry.last_obstacle());
             println!("widget hidden, last obstacle: {obstacle:?}");
@@ -506,10 +499,8 @@ impl Application {
     /// Replaces the video or the previewed window.
     fn preview_window(&mut self, source: WindowSource) {
         self.stop_video();
-        if self.video_place.monitor.is_some() {
-            // Hides the preview until the other taskbar is measured.
-            self.taskbars.video = None;
-        }
+        // Hides the preview until its taskbar is measured.
+        self.taskbars.video = None;
         match OverlayHost::new(Source::Window(source)) {
             Ok(overlay) => self.overlay = Some(overlay),
             Err(error) => {
@@ -519,22 +510,32 @@ impl Application {
         }
     }
 
-    /// Only something to show is worth the queries for a second taskbar.
+    /// Only something to show is worth the queries for another taskbar.
     fn remeasure(&self) {
         let is_playing = matches!(&self.video, Some(video) if !video.is_stopping());
         let is_needed = is_playing || self.previewed().is_some();
-        let monitor = self.video_place.monitor.clone().filter(|_| is_needed);
+        let video = is_needed.then(|| self.video_place.monitor.clone());
+        let chart = self.chart_place.as_ref().map(|place| place.monitor.clone());
+        let wanted = [chart.clone().or(video.clone()), video.or(chart)].map(Option::flatten);
         // A stopped monitor has already reported its error and hidden the widgets.
-        let _ = self.monitor.remeasure.send(monitor);
+        let _ = self.monitor.remeasure.send(wanted);
     }
 
-    fn place_video(&mut self, place: VideoPlace) {
-        place.save();
+    fn place_video(&mut self, place: Place) {
+        place.save_video();
         if place.monitor != self.video_place.monitor {
             // Hides the video until the other taskbar is measured.
             self.taskbars.video = None;
         }
         self.video_place = place;
+    }
+
+    /// Hides the chart for `None`.
+    fn place_chart(&mut self, place: Option<Place>) {
+        Place::save_chart(place.as_ref());
+        // Hides the chart until its taskbar is measured.
+        self.taskbars.chart = None;
+        self.chart_place = place;
     }
 
     fn is_overlay(&self, window: HWND) -> bool {
@@ -626,15 +627,27 @@ impl Application {
             .as_ref()
             .is_some_and(|video| !video.is_stopping());
         let mut places = placement::choices(&taskbar::screens());
-        // Without the chosen screen the video is on the primary one.
-        let mut current = self.video_place.clone();
-        if !places.iter().any(|(place, _)| *place == current) {
-            current.monitor = None;
-        }
-        let texts: Vec<_> = places
-            .iter()
-            .map(|(place, text)| (text.clone(), *place == current))
-            .collect();
+        let mark = |current: &Place| {
+            // Without the chosen screen the widget is on the primary one.
+            let is_missing = !places.iter().any(|(place, _)| place == current);
+            let monitor = current.monitor.clone().filter(|_| !is_missing);
+            let current = Place {
+                monitor,
+                ..*current
+            };
+            let marked = places.iter();
+            let marked = marked.map(|(place, text)| (text.clone(), *place == current));
+            marked.collect::<Vec<_>>()
+        };
+        let video_places = mark(&self.video_place);
+        let mut chart_places = match &self.chart_place {
+            Some(place) => mark(place),
+            None => places
+                .iter()
+                .map(|(_, text)| (text.clone(), false))
+                .collect(),
+        };
+        chart_places.push(("不顯示".into(), self.chart_place.is_none()));
         let mut sources = preview::sources();
         let windows: Vec<_> = sources
             .iter()
@@ -644,7 +657,8 @@ impl Application {
         let instruments = self.fugle.instruments();
         let shown = self.shown_instrument();
         let submenus = Submenus {
-            places: texts,
+            video_places,
+            chart_places,
             windows,
             instruments: instruments
                 .iter()
@@ -673,8 +687,14 @@ impl Application {
                 None
             }
             Some(MenuChoice::Command(command)) => Some(command),
-            Some(MenuChoice::Place(index)) => {
+            Some(MenuChoice::VideoPlace(index)) => {
                 self.place_video(places.swap_remove(index).0);
+                None
+            }
+            Some(MenuChoice::ChartPlace(index)) => {
+                // The item after the places hides the chart.
+                let place = (index < places.len()).then(|| places.swap_remove(index).0);
+                self.place_chart(place);
                 None
             }
             Some(MenuChoice::Window(index)) => {
@@ -841,7 +861,8 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
         provider: MarketProviderStatus::Unknown,
         video: video.map(|request| Video::play(request, None, controller.0, VIDEO_CHANGED)),
         overlay: None,
-        video_place: VideoPlace::load(),
+        chart_place: Place::load_chart(),
+        video_place: Place::load_video(),
         video_area: None,
         is_following: false,
         controls: None,

@@ -57,7 +57,8 @@ pub enum MenuCommand {
 pub enum MenuChoice {
     Command(MenuCommand),
     /// The index into the places given to `show_menu`.
-    Place(usize),
+    VideoPlace(usize),
+    ChartPlace(usize),
     /// The index into the windows given to `show_menu`.
     Window(usize),
     /// The index into the instruments given to `show_menu`.
@@ -65,8 +66,9 @@ pub enum MenuChoice {
 }
 
 /// The first identifier of the places. Smaller ones belong to `MenuCommand`.
-const FIRST_PLACE: usize = 100;
-const FIRST_INSTRUMENT: usize = 200;
+const FIRST_VIDEO_PLACE: usize = 100;
+const FIRST_CHART_PLACE: usize = 200;
+const FIRST_INSTRUMENT: usize = 300;
 const FIRST_WINDOW: usize = 1000;
 const RETURN_KEY: usize = 0x0d;
 
@@ -415,7 +417,9 @@ unsafe extern "system" fn filter_message(code: i32, wparam: WPARAM, lparam: LPAR
 
 /// The choices of the submenus.
 pub struct Submenus {
-    pub places: Vec<MenuItem>,
+    pub video_places: Vec<MenuItem>,
+    /// The last one hides the chart.
+    pub chart_places: Vec<MenuItem>,
     pub windows: Vec<MenuItem>,
     pub instruments: Vec<MenuItem>,
 }
@@ -539,7 +543,10 @@ pub fn show_menu(
         w!("影片瀏覽器(&B)…"),
     )?;
     let places = MenuBuilder::menu()?;
-    MenuBuilder::choices(&places, &submenus.places, FIRST_PLACE, 2)?;
+    MenuBuilder::choices(&places, &submenus.chart_places, FIRST_CHART_PLACE, 2)?;
+    builder.submenu(&settings, places, '\u{E9D2}', w!("走勢圖位置(&C)"))?;
+    let places = MenuBuilder::menu()?;
+    MenuBuilder::choices(&places, &submenus.video_places, FIRST_VIDEO_PLACE, 2)?;
     builder.submenu(&settings, places, '\u{E90E}', w!("影片位置(&L)"))?;
     builder.switch(
         &settings,
@@ -581,8 +588,11 @@ pub fn show_menu(
     if let Some(choice) = adjustment(choice.0 as usize) {
         return Ok(Some(choice));
     }
-    if let Some(place) = (choice.0 as usize).checked_sub(FIRST_PLACE) {
-        return Ok(Some(MenuChoice::Place(place)));
+    if let Some(place) = (choice.0 as usize).checked_sub(FIRST_CHART_PLACE) {
+        return Ok(Some(MenuChoice::ChartPlace(place)));
+    }
+    if let Some(place) = (choice.0 as usize).checked_sub(FIRST_VIDEO_PLACE) {
+        return Ok(Some(MenuChoice::VideoPlace(place)));
     }
     let mut commands = builder.commands.into_iter();
     let chosen = commands.find(|command| *command as i32 == choice.0);
