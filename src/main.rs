@@ -23,6 +23,7 @@ mod tray;
 mod video;
 mod watchdog;
 mod watchlist;
+mod wheel;
 mod youtube;
 
 use std::process::ExitCode;

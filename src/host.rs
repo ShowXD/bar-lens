@@ -8,9 +8,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_STYLE, GetAncestor, GetCursorPos, GetMessageW, GetWindowRect, HWND_TOP, IsWindow,
     IsWindowVisible, KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetParent, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_LBUTTONUP,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WindowFromPoint,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_INPUT,
+    WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    WindowFromPoint,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
@@ -30,6 +31,7 @@ use crate::taskbar::{self, Taskbar, TaskbarMonitor, Taskbars};
 use crate::tray::{self, MenuChoice, MenuCommand, Submenus, TrayIcon};
 use crate::video::{Video, VideoChoice, VideoCommand, VideoControls, VideoEvent, VideoRequest};
 use crate::watchdog;
+use crate::wheel::Wheel;
 
 pub const CONTROLLER_CLASS: PCWSTR = w!("BarLensController");
 const WIDGET_CLASS: PCWSTR = w!("BarLensWidget");
@@ -209,6 +211,7 @@ struct Application {
     host: Option<EmbeddedHost>,
     /// The identifier of the chosen instrument, which may be missing at the moment.
     instrument: Option<String>,
+    wheel: Wheel,
     calendar: Calendar,
     fugle: Fugle,
     /// What the user was last told about.
@@ -334,11 +337,30 @@ impl Application {
     }
 
     fn follow_pointer(&mut self) {
+        let is_hovered = self.host.as_ref().is_some_and(EmbeddedHost::is_hovered);
+        self.wheel.listen(self.controller, is_hovered);
         if let Some(host) = &self.host
             && let Some((appearance, _)) = host.drawn
-            && appearance.is_hovered != host.is_hovered()
+            && appearance.is_hovered != is_hovered
         {
             self.refresh_widget();
+        }
+    }
+
+    /// Goes through the instruments in the order of the menu, and from the last one to the first.
+    fn turn_wheel(&mut self, lparam: LPARAM) {
+        let steps = self.wheel.steps(lparam);
+        // The pointer may have left since the last look.
+        if steps == 0 || !self.host.as_ref().is_some_and(EmbeddedHost::is_hovered) {
+            return;
+        }
+        let instruments = self.fugle.instruments();
+        let shown = self.shown_instrument();
+        let index = instruments.iter().position(|known| known.id == shown.id);
+        let index = index.unwrap_or(0) as isize + steps;
+        let index = index.rem_euclid(instruments.len() as isize) as usize;
+        if instruments[index].id != shown.id {
+            self.show_instrument(&instruments[index]);
         }
     }
 
@@ -788,6 +810,7 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
         taskbars: Taskbars::default(),
         host: None,
         instrument: platform::read_setting(INSTRUMENT_SETTING),
+        wheel: Wheel::default(),
         calendar: holidays::load(Day::at(now())),
         fugle: Fugle::start(move || post(HWND(window as _), QUOTES_CHANGED)),
         provider: MarketProviderStatus::Unknown,
@@ -838,6 +861,11 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
                 application.refresh_widget();
             }
             QUOTES_CHANGED if message.hwnd == controller.0 => application.update_quotes(),
+            WM_INPUT if message.hwnd == controller.0 => {
+                application.turn_wheel(message.lParam);
+                // SAFETY: `message` was filled in by GetMessageW. Windows frees the input there.
+                unsafe { DispatchMessageW(&message) };
+            }
             VIDEO_CHANGED if message.hwnd == controller.0 => application.update_video(),
             VIDEO_CLICKED | CLOSE_VIDEO | WM_TIMER if application.is_overlay(message.hwnd) => {
                 match message.message {
