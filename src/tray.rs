@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::ptr::null_mut;
 
 use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::Graphics::Gdi::{HBITMAP, InvalidateRect};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
 };
@@ -19,12 +19,12 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CheckMenuItem, CreatePopupMenu, DestroyMenu, FindWindowExW,
     GetCursorPos, GetMenuItemCount, GetMenuItemID, GetMenuState, HHOOK, HMENU, MENUINFO,
-    MENUITEMINFOW, MF_BYCOMMAND, MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MF_HILITE, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MIIM_BITMAP, MIM_STYLE, MNS_CHECKORBMP, MSG, MSGF_MENU,
+    MENUITEMINFOW, MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MF_HILITE, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MIIM_BITMAP, MIM_STYLE, MNS_CHECKORBMP, MSG, MSGF_MENU,
     MenuItemFromPoint, SM_CXSMICON, SetForegroundWindow, SetMenuInfo, SetMenuItemInfoW,
     SetWindowsHookExW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    UnhookWindowsHookEx, WH_MSGFILTER, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    UnhookWindowsHookEx, WH_MSGFILTER, WM_APP, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 
@@ -63,6 +63,13 @@ pub enum MenuChoice {
     Window(usize),
     /// The index into the instruments given to `show_menu`.
     Instrument(usize),
+}
+
+/// What happens while the menu stays open.
+pub enum MenuEvent {
+    Adjustment(MenuChoice),
+    /// A message of BarLens to the window of the menu, which would get lost otherwise.
+    Message(u32),
 }
 
 /// The first identifier of the places. Smaller ones belong to `MenuCommand`.
@@ -246,25 +253,26 @@ impl MenuBuilder {
         Ok(handle)
     }
 
-    /// Puts `symbol` beside the last item. The menu also works without it.
+    /// Puts `symbol` beside the last item.
     fn add_symbol(&mut self, menu: &Menu, symbol: char) {
-        let outcome = Glyph::new(symbol, self.glyph_size, self.is_light).and_then(|glyph| {
-            let info = MENUITEMINFOW {
-                cbSize: size_of::<MENUITEMINFOW>() as u32,
-                fMask: MIIM_BITMAP,
-                hbmpItem: glyph.0,
-                ..Default::default()
-            };
-            self.glyphs.push(glyph);
-            // SAFETY: The menu exists, and `glyphs` keeps the bitmap.
-            unsafe {
-                let last = GetMenuItemCount(Some(menu.0)) - 1;
-                SetMenuItemInfoW(menu.0, last as u32, true, &info)
-            }
-        });
-        if let Err(error) = outcome {
+        let Some(symbol) = self.symbol(symbol) else {
+            return;
+        };
+        // SAFETY: The menu exists.
+        let last = unsafe { GetMenuItemCount(Some(menu.0)) } - 1;
+        if let Err(error) = set_symbol(menu.0, last as u32, symbol) {
             eprintln!("cannot add a symbol to the menu: {error}");
         }
+    }
+
+    /// The menu also works without it.
+    fn symbol(&mut self, symbol: char) -> Option<HBITMAP> {
+        let glyph = Glyph::new(symbol, self.glyph_size, self.is_light)
+            .inspect_err(|error| eprintln!("cannot draw a symbol of the menu: {error}"))
+            .ok()?;
+        let bitmap = glyph.0;
+        self.glyphs.push(glyph);
+        Some(bitmap)
     }
 }
 
@@ -272,9 +280,17 @@ impl MenuBuilder {
 fn adjustment(identifier: usize) -> Option<MenuChoice> {
     const VOLUME_UP: usize = MenuCommand::VolumeUp as usize;
     const VOLUME_DOWN: usize = MenuCommand::VolumeDown as usize;
+    const AUTOSTART: usize = MenuCommand::ToggleAutostart as usize;
     match identifier {
         VOLUME_UP => Some(MenuChoice::Command(MenuCommand::VolumeUp)),
         VOLUME_DOWN => Some(MenuChoice::Command(MenuCommand::VolumeDown)),
+        AUTOSTART => Some(MenuChoice::Command(MenuCommand::ToggleAutostart)),
+        FIRST_VIDEO_PLACE..FIRST_CHART_PLACE => {
+            Some(MenuChoice::VideoPlace(identifier - FIRST_VIDEO_PLACE))
+        }
+        FIRST_CHART_PLACE..FIRST_INSTRUMENT => {
+            Some(MenuChoice::ChartPlace(identifier - FIRST_CHART_PLACE))
+        }
         FIRST_INSTRUMENT..FIRST_WINDOW => {
             Some(MenuChoice::Instrument(identifier - FIRST_INSTRUMENT))
         }
@@ -285,9 +301,13 @@ fn adjustment(identifier: usize) -> Option<MenuChoice> {
 /// The menu on the screen. Windows closes a menu with every choice, so choices that should leave
 /// it open are taken out of the menu's own message loop.
 struct OpenMenu<'a> {
-    video: HMENU,
-    instruments: HMENU,
-    adjust: &'a mut dyn FnMut(MenuChoice),
+    window: HWND,
+    /// The menus with choices that leave them open. Submenus come before the menu they belong to,
+    /// where their item is highlighted as well.
+    adjustable: [HMENU; 5],
+    /// What the item shows without a check mark.
+    autostart_symbol: Option<HBITMAP>,
+    on_event: &'a mut dyn FnMut(MenuEvent),
     /// Whether the menu does not know that a mouse button is down.
     has_hidden_press: bool,
 }
@@ -295,6 +315,10 @@ struct OpenMenu<'a> {
 impl OpenMenu<'_> {
     /// Returns whether the menu must not see `message`.
     fn handle(&mut self, message: &MSG) -> bool {
+        if message.hwnd == self.window && (WM_APP..0xc000).contains(&message.message) {
+            (self.on_event)(MenuEvent::Message(message.message));
+            return false;
+        }
         // A menu that sees only one half of a click does not close any more.
         if matches!(message.message, WM_LBUTTONUP | WM_RBUTTONUP) {
             return std::mem::take(&mut self.has_hidden_press);
@@ -303,9 +327,8 @@ impl OpenMenu<'_> {
             message.message,
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK
         );
-        let menus = [self.instruments, self.video];
-        // SAFETY: Both menus exist while they are on the screen.
-        let chosen = menus.into_iter().find_map(|menu| unsafe {
+        // SAFETY: The menus exist while they are on the screen.
+        let chosen = self.adjustable.into_iter().find_map(|menu| unsafe {
             let index = match message.message {
                 _ if is_press => u32::try_from(MenuItemFromPoint(None, menu, message.pt)).ok(),
                 WM_KEYDOWN if message.wParam.0 == RETURN_KEY => (0..GetMenuItemCount(Some(menu))
@@ -331,33 +354,60 @@ impl OpenMenu<'_> {
         let Some(choice) = adjustment(identifier as usize) else {
             return false;
         };
-        if matches!(choice, MenuChoice::Instrument(_)) {
-            self.check_instrument(identifier);
+        match choice {
+            MenuChoice::Command(MenuCommand::ToggleAutostart) => {
+                let is_on = state & MF_CHECKED.0 == 0;
+                check(menu, index, is_on);
+                let symbol = self.autostart_symbol.filter(|_| !is_on);
+                if let Err(error) = set_symbol(menu, index, symbol.unwrap_or_default()) {
+                    eprintln!("cannot change the symbol of a menu item: {error}");
+                }
+            }
+            MenuChoice::Command(_) => {}
+            // One of several.
+            _ => {
+                // SAFETY: As above.
+                let count = unsafe { GetMenuItemCount(Some(menu)) } as u32;
+                for other in 0..count {
+                    check(menu, other, other == index);
+                }
+            }
         }
-        (self.adjust)(choice);
+        repaint_menus();
+        (self.on_event)(MenuEvent::Adjustment(choice));
         self.has_hidden_press = is_press;
         true
     }
+}
 
-    fn check_instrument(&self, identifier: u32) {
-        // SAFETY: The menu exists while it is on the screen. Only its windows are repainted.
-        unsafe {
-            for index in 0..GetMenuItemCount(Some(self.instruments)) {
-                let item = GetMenuItemID(self.instruments, index);
-                let state = if item == identifier {
-                    MF_CHECKED
-                } else {
-                    MF_UNCHECKED
-                };
-                CheckMenuItem(self.instruments, item, (MF_BYCOMMAND | state).0);
-            }
-            let mut window = None;
-            while let Ok(next) = FindWindowExW(None, window, w!("#32768"), None) {
-                let _ = InvalidateRect(Some(next), None, true);
-                window = Some(next);
-            }
+fn check(menu: HMENU, index: u32, is_checked: bool) {
+    let state = if is_checked { MF_CHECKED } else { MF_UNCHECKED };
+    // SAFETY: A stale menu only makes the call fail.
+    unsafe { CheckMenuItem(menu, index, (MF_BYPOSITION | state).0) };
+}
+
+fn repaint_menus() {
+    let mut window = None;
+    // SAFETY: Only repaints. A stale window ends the search.
+    unsafe {
+        while let Ok(next) = FindWindowExW(None, window, w!("#32768"), None) {
+            let _ = InvalidateRect(Some(next), None, true);
+            window = Some(next);
         }
     }
+}
+
+/// Null removes the symbol.
+fn set_symbol(menu: HMENU, index: u32, symbol: HBITMAP) -> Result<()> {
+    let info = MENUITEMINFOW {
+        cbSize: size_of::<MENUITEMINFOW>() as u32,
+        fMask: MIIM_BITMAP,
+        hbmpItem: symbol,
+        ..Default::default()
+    };
+    // SAFETY: A stale menu only makes the call fail. `MenuBuilder` keeps the bitmap longer than
+    // the menu.
+    unsafe { SetMenuItemInfoW(menu, index, true, &info) }
 }
 
 thread_local! {
@@ -434,7 +484,7 @@ pub fn show_menu(
     controls: Option<VideoControls>,
     submenus: &Submenus,
     is_previewing: bool,
-    adjust: &mut dyn FnMut(MenuChoice),
+    on_event: &mut dyn FnMut(MenuEvent),
 ) -> Result<Option<MenuChoice>> {
     let is_light = platform::is_light_taskbar();
     platform::set_menu_theme(is_light);
@@ -544,10 +594,10 @@ pub fn show_menu(
     )?;
     let places = MenuBuilder::menu()?;
     MenuBuilder::choices(&places, &submenus.chart_places, FIRST_CHART_PLACE, 2)?;
-    builder.submenu(&settings, places, '\u{E9D2}', w!("走勢圖位置(&C)"))?;
+    let chart_places = builder.submenu(&settings, places, '\u{E9D2}', w!("走勢圖位置(&C)"))?;
     let places = MenuBuilder::menu()?;
     MenuBuilder::choices(&places, &submenus.video_places, FIRST_VIDEO_PLACE, 2)?;
-    builder.submenu(&settings, places, '\u{E90E}', w!("影片位置(&L)"))?;
+    let video_places = builder.submenu(&settings, places, '\u{E90E}', w!("影片位置(&L)"))?;
     builder.switch(
         &settings,
         MenuCommand::ToggleAutostart,
@@ -555,7 +605,8 @@ pub fn show_menu(
         '\u{E7E8}',
         w!("開機時自動啟動(&A)"),
     )?;
-    builder.submenu(&menu, settings, '\u{E713}', w!("設定(&S)"))?;
+    let autostart_symbol = builder.symbol('\u{E7E8}');
+    let settings = builder.submenu(&menu, settings, '\u{E713}', w!("設定(&S)"))?;
     builder.command(&menu, MenuCommand::Quit, '\u{E711}', w!("結束 BarLens(&X)"))?;
 
     // SAFETY: `menu` and `open` outlive the calls, and `window` belongs to this thread.
@@ -565,9 +616,10 @@ pub fn show_menu(
         // Otherwise a click elsewhere would not close the menu.
         let _ = SetForegroundWindow(window);
         let mut open = OpenMenu {
-            video,
-            instruments,
-            adjust,
+            window,
+            adjustable: [chart_places, video_places, settings, instruments, video],
+            autostart_symbol,
+            on_event,
             has_hidden_press: false,
         };
         let _filter = MenuFilter::new(&mut open)?;
@@ -587,12 +639,6 @@ pub fn show_menu(
     // Chosen with the letter of the item, or by dragging the mouse to it.
     if let Some(choice) = adjustment(choice.0 as usize) {
         return Ok(Some(choice));
-    }
-    if let Some(place) = (choice.0 as usize).checked_sub(FIRST_CHART_PLACE) {
-        return Ok(Some(MenuChoice::ChartPlace(place)));
-    }
-    if let Some(place) = (choice.0 as usize).checked_sub(FIRST_VIDEO_PLACE) {
-        return Ok(Some(MenuChoice::VideoPlace(place)));
     }
     let mut commands = builder.commands.into_iter();
     let chosen = commands.find(|command| *command as i32 == choice.0);

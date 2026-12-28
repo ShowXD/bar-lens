@@ -135,7 +135,7 @@ BarLens 啟動時會以 `--watch` 帶起另一個 BarLens 程序，每 0.5 秒�
 
 ### 掛載順序
 
-1. 建立視窗時帶 `WS_EX_NOACTIVATE`、`WS_EX_TOOLWINDOW`、`WS_EX_LAYERED`、`WS_EX_TRANSPARENT`。最後一項讓滑鼠穿透到工作列，避免 UI thread 卡住時連帶卡住工作列的點擊；因此 Embedded Host 的元件目前不能接收點擊。滾輪改用 Raw Input（`src/wheel.rs`）：只在游標停在元件上時以 `RIDEV_INPUTSINK` 監聽，離開就取消，因為監聽時每次移動滑鼠都會產生訊息。它只接收而不攔截，不像 `WH_MOUSE_LL` 掛鉤會在程式卡住時拖慢滑鼠；滾輪訊息仍會傳給工作列。
+1. 建立視窗時帶 `WS_EX_NOACTIVATE`、`WS_EX_TOOLWINDOW`、`WS_EX_LAYERED`、`WS_EX_TRANSPARENT`。最後一項讓滑鼠穿透到工作列，避免 UI thread 卡住時連帶卡住工作列的點擊；因此 Embedded Host 的元件目前不能接收點擊。滾輪改用 Raw Input（`src/wheel.rs`）：只在游標停在元件上時以 `RIDEV_INPUTSINK` 監聽，離開就取消，因為監聽時每次移動滑鼠都會產生訊息。它只接收而不攔截，不像 `WH_MOUSE_LL` 掛鉤會在程式卡住時拖慢滑鼠；滾輪訊息仍會傳給工作列。前景是系統管理員權限的程式（例如工作管理員）時，滾輪無法切換商品；原因推測是 Windows 不把 Raw Input 傳給權限較低的 BarLens `[推論]`。這時只要游標停在元件上，就暫時移除 `WS_EX_TRANSPARENT`，直接接收 `WM_MOUSEWHEEL`；期間在元件上的點擊不會傳到工作列，UI thread 卡住時由 watchdog 處理。
 2. 呼叫 `SetParent` 前先清除 `WS_POPUP` 並設定 `WS_CHILD`，因為 `SetParent` 不會自行修改這兩個樣式。`[文件]` [SetParent](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setparent)
 3. 呼叫後以 `GetParent` 確認結果。原父視窗是桌面時，`SetParent` 的回傳值不能單獨用來判斷成敗 `[推論]`。
 

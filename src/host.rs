@@ -5,13 +5,13 @@ use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, WPA
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GA_PARENT, GA_ROOT,
-    GWL_STYLE, GetAncestor, GetCursorPos, GetMessageW, GetWindowRect, HWND_TOP, IsWindow,
-    IsWindowVisible, KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetParent, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_INPUT,
-    WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
-    WindowFromPoint,
+    GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetCursorPos, GetMessageW, GetWindowRect, HWND_TOP,
+    IsWindow, IsWindowVisible, KillTimer, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetParent,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+    WM_APP, WM_CLOSE, WM_INPUT, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
@@ -29,13 +29,18 @@ use crate::quotes::{self, Instrument, MarketProviderStatus};
 use crate::render::{Appearance, Renderer};
 use crate::sessions::{Calendar, Day};
 use crate::taskbar::{self, Taskbar, TaskbarMonitor, Taskbars};
-use crate::tray::{self, MenuChoice, MenuCommand, Submenus, TrayIcon};
+use crate::tray::{self, MenuChoice, MenuCommand, MenuEvent, Submenus, TrayIcon};
 use crate::video::{Video, VideoChoice, VideoCommand, VideoControls, VideoEvent, VideoRequest};
 use crate::watchdog;
-use crate::wheel::Wheel;
+use crate::wheel::{self, Wheel};
 
 pub const CONTROLLER_CLASS: PCWSTR = w!("BarLensController");
 const WIDGET_CLASS: PCWSTR = w!("BarLensWidget");
+/// WS_EX_TRANSPARENT lets clicks through to the taskbar. After a click on the widget itself, a hung
+/// UI thread would block every click on the taskbar.
+const WIDGET_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(
+    WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0,
+);
 
 // Window procedures only post these. Handling them in the message loop keeps all state out of
 // reentrant window procedures, because SetParent and SetWindowPos can dispatch sent messages.
@@ -96,6 +101,7 @@ struct EmbeddedHost {
     taskbar: isize,
     /// What the window shows.
     drawn: Option<(Appearance, Card)>,
+    catches_mouse: bool,
 }
 
 impl EmbeddedHost {
@@ -103,10 +109,8 @@ impl EmbeddedHost {
         let parent = HWND(taskbar as *mut _);
         // SAFETY: The class is registered; `parent` may be stale, in which case SetParent fails.
         unsafe {
-            // WS_EX_TRANSPARENT lets clicks through to the taskbar. After a click on the widget
-            // itself, a hung UI thread would block every click on the taskbar.
             let window = Window(CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                WIDGET_STYLE,
                 WIDGET_CLASS,
                 w!("BarLens"),
                 WS_POPUP,
@@ -139,6 +143,7 @@ impl EmbeddedHost {
                 window,
                 taskbar,
                 drawn: None,
+                catches_mouse: false,
             })
         }
     }
@@ -170,6 +175,21 @@ impl EmbeddedHost {
                 // Something else can cover the taskbar.
                 && GetAncestor(WindowFromPoint(pointer), GA_ROOT).0 as isize == self.taskbar
         }
+    }
+
+    /// Lets the widget get the messages of the mouse instead of the taskbar.
+    fn catch_mouse(&mut self, is_wanted: bool) {
+        if self.catches_mouse == is_wanted {
+            return;
+        }
+        self.catches_mouse = is_wanted;
+        let style = if is_wanted {
+            WIDGET_STYLE & !WS_EX_TRANSPARENT
+        } else {
+            WIDGET_STYLE
+        };
+        // SAFETY: The window belongs to this thread.
+        unsafe { SetWindowLongPtrW(self.window.0, GWL_EXSTYLE, style.0 as isize) };
     }
 
     fn draw_card(&mut self, renderer: &Renderer, appearance: Appearance, card: Card) -> Result<()> {
@@ -329,7 +349,13 @@ impl Application {
 
     fn follow_pointer(&mut self) {
         let is_hovered = self.host.as_ref().is_some_and(EmbeddedHost::is_hovered);
-        self.wheel.listen(self.controller, is_hovered);
+        // Then only the window below the pointer hears of the wheel.
+        let is_blocked = is_hovered && platform::is_raw_input_blocked();
+        self.wheel
+            .listen(self.controller, is_hovered && !is_blocked);
+        if let Some(host) = &mut self.host {
+            host.catch_mouse(is_blocked);
+        }
         if let Some(host) = &self.host
             && let Some((appearance, _)) = host.drawn
             && appearance.is_hovered != is_hovered
@@ -339,8 +365,8 @@ impl Application {
     }
 
     /// Goes through the instruments in the order of the menu, and from the last one to the first.
-    fn turn_wheel(&mut self, lparam: LPARAM) {
-        let steps = self.wheel.steps(lparam);
+    fn turn_wheel(&mut self, amount: i32) {
+        let steps = self.wheel.turn(amount);
         // The pointer may have left since the last look.
         if steps == 0 || !self.host.as_ref().is_some_and(EmbeddedHost::is_hovered) {
             return;
@@ -528,14 +554,25 @@ impl Application {
             self.taskbars.video = None;
         }
         self.video_place = place;
+        self.remeasure();
+        self.update();
     }
 
     /// Hides the chart for `None`.
     fn place_chart(&mut self, place: Option<Place>) {
         Place::save_chart(place.as_ref());
-        // Hides the chart until its taskbar is measured.
-        self.taskbars.chart = None;
+        let monitor = |place: &Option<Place>| place.as_ref().map(|place| place.monitor.clone());
+        if monitor(&place) != monitor(&self.chart_place) {
+            // Hides the chart until the other taskbar is measured.
+            self.taskbars.chart = None;
+        }
         self.chart_place = place;
+        self.remeasure();
+        self.update();
+    }
+
+    fn is_widget(&self, window: HWND) -> bool {
+        matches!(&self.host, Some(host) if host.window.0 == window)
     }
 
     fn is_overlay(&self, window: HWND) -> bool {
@@ -594,8 +631,19 @@ impl Application {
     }
 
     /// Follows a choice that leaves the menu open.
-    fn adjust(&mut self, choice: MenuChoice, instruments: &[Instrument]) {
+    fn adjust(
+        &mut self,
+        choice: MenuChoice,
+        places: &[(Place, String)],
+        instruments: &[Instrument],
+    ) {
         match choice {
+            MenuChoice::VideoPlace(index) => self.place_video(places[index].0.clone()),
+            // The item after the places hides the chart.
+            MenuChoice::ChartPlace(index) => {
+                self.place_chart(places.get(index).map(|(place, _)| place.clone()));
+            }
+            MenuChoice::Command(MenuCommand::ToggleAutostart) => self.toggle_autostart(),
             MenuChoice::Instrument(index) => self.show_instrument(&instruments[index]),
             MenuChoice::Command(MenuCommand::VolumeUp) => self.change_volume(VOLUME_STEP),
             MenuChoice::Command(MenuCommand::VolumeDown) => self.change_volume(-VOLUME_STEP),
@@ -626,7 +674,7 @@ impl Application {
             .video
             .as_ref()
             .is_some_and(|video| !video.is_stopping());
-        let mut places = placement::choices(&taskbar::screens());
+        let places = placement::choices(&taskbar::screens());
         let mark = |current: &Place| {
             // Without the chosen screen the widget is on the primary one.
             let is_missing = !places.iter().any(|(place, _)| place == current);
@@ -672,33 +720,24 @@ impl Application {
             self.controls,
             &submenus,
             self.previewed().is_some(),
-            &mut |choice| self.adjust(choice, &instruments),
+            &mut |event| match event {
+                MenuEvent::Adjustment(choice) => self.adjust(choice, &places, &instruments),
+                MenuEvent::Message(TASKBAR_CHANGED | SETTINGS_CHANGED) => self.update(),
+                MenuEvent::Message(_) => {}
+            },
         )
         .unwrap_or_else(|error| {
             eprintln!("cannot show the menu: {error}");
             None
         });
         let command = match choice {
-            Some(
-                choice @ (MenuChoice::Instrument(_)
-                | MenuChoice::Command(MenuCommand::VolumeUp | MenuCommand::VolumeDown)),
-            ) => {
-                self.adjust(choice, &instruments);
-                None
-            }
             Some(MenuChoice::Command(command)) => Some(command),
-            Some(MenuChoice::VideoPlace(index)) => {
-                self.place_video(places.swap_remove(index).0);
-                None
-            }
-            Some(MenuChoice::ChartPlace(index)) => {
-                // The item after the places hides the chart.
-                let place = (index < places.len()).then(|| places.swap_remove(index).0);
-                self.place_chart(place);
-                None
-            }
             Some(MenuChoice::Window(index)) => {
                 self.preview_window(sources.swap_remove(index).0);
+                None
+            }
+            Some(choice) => {
+                self.adjust(choice, &places, &instruments);
                 None
             }
             None => None,
@@ -715,9 +754,13 @@ impl Application {
             Some(MenuCommand::SetUpBrowser) => self.play_video(VideoChoice::SetUp),
             Some(MenuCommand::SetWatchlist) => self.fugle.show_watchlist_window(),
             Some(MenuCommand::SetKey) => self.fugle.show_key_window(),
-            Some(MenuCommand::ToggleAutostart) => self.toggle_autostart(),
             Some(MenuCommand::Quit) => return true,
-            Some(MenuCommand::VolumeUp | MenuCommand::VolumeDown) | None => {}
+            Some(
+                command @ (MenuCommand::VolumeUp
+                | MenuCommand::VolumeDown
+                | MenuCommand::ToggleAutostart),
+            ) => self.adjust(MenuChoice::Command(command), &places, &instruments),
+            None => {}
         }
         // Catch up with the messages that were lost while the menu was open.
         self.remeasure();
@@ -794,6 +837,9 @@ unsafe extern "system" fn widget_procedure(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_MOUSEACTIVATE {
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
     // SAFETY: Forwards the unmodified arguments received from the system.
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
@@ -912,9 +958,12 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
             }
             QUOTES_CHANGED if message.hwnd == controller.0 => application.update_quotes(),
             WM_INPUT if message.hwnd == controller.0 => {
-                application.turn_wheel(message.lParam);
+                application.turn_wheel(wheel::turned(message.lParam).unwrap_or(0));
                 // SAFETY: `message` was filled in by GetMessageW. Windows frees the input there.
                 unsafe { DispatchMessageW(&message) };
+            }
+            WM_MOUSEWHEEL if application.is_widget(message.hwnd) => {
+                application.turn_wheel(i32::from((message.wParam.0 >> 16) as i16));
             }
             VIDEO_CHANGED if message.hwnd == controller.0 => application.update_video(),
             VIDEO_CLICKED | CLOSE_VIDEO | WM_TIMER if application.is_overlay(message.hwnd) => {
