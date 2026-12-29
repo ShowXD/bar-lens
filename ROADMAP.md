@@ -48,8 +48,6 @@
   - `build.rs` 加入 `/DEPENDENTLOADFLAG:0x800`，防止載入執行檔旁的假 DLL，已驗證。
   - 再依單一職責拆分：`host.rs` 拆出 `application.rs`，`video.rs` 拆出 `browser.rs`，`follow.rs` 拆出 `tabs.rs`，視窗的共用功能集中到 `window.rs`。檔案之間不再有循環依賴，重複的註解已移除，README 已更新。使用者已試用確認，包括跟隨背景分頁。檔案分工見 [ARCHITECTURE.md](ARCHITECTURE.md#模組)。
 - **進行中**（#45）：`ci.yml` 與新增的 `release.yml` 改為呼叫 `ShowXD/dev-workflows` 的共用流程，每次推送 `main` 都更新預覽版 `main-build`。執行檔檢查已在本機以 PowerShell 驗證，流程本身尚未在 GitHub 執行。
-  - **等待**：先合併 `ShowXD/dev-workflows` 的 `feature/rust-workflows`，並在本 Repository 設定 `SEMGREP_APP_TOKEN`。
-  - **已知問題**：共用的 `security.yml` 沒有把 `GITHUB_TOKEN` 傳給 Gitleaks，因此 PR 上的 Gitleaks 一定失敗。
 - **下一步**：完成 #45，再確認交易日換日。全螢幕遊戲可測試時，再完成 #2。重啟 Explorer、變更縮放與主題，以及自動操作滑鼠前，需先告知使用者。
 
 ## 階段總覽
