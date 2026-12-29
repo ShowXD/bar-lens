@@ -4,7 +4,7 @@
 
 更新日期：2026-12-29
 
-- **目標**：[Phase 4](#phase-4widget-管理)。目前分支為 `feature/shared-workflows`。
+- **目標**：[Phase 4](#phase-4widget-管理)。目前沒有進行中的分支。
 - **已完成**：可行性查證；五份規劃文件已通過審查。Phase 1 計畫原則上已同意。
 - **已完成並合併**：Rust 專案骨架與 CI（#1）。
 - **已合併、驗收未完成**：工作列測試元件（#2，PR #5）。阻塞測試已完成，只剩全螢幕遊戲。掛載、定位、繪圖與程式結束已在 E1 驗證，結果見[測試結果](#測試結果)。主題切換、Explorer 重啟、5 分鐘閒置、縮放、自動隱藏與工作列點擊也已通過。全螢幕已用測試視窗與實際影片驗證；遊戲尚未測試，驗收項目維持未完成。
@@ -47,8 +47,8 @@
 - **已完成並合併**（PR #44）：整理程式碼與安全性檢查。`src/tray.rs` 拆出 `src/menu.rs` 與 `src/clipboard.rs`，重複的 COM、計時器與訊息程式碼合併。已停用 HTTP 重新導向，避免金鑰送到其他主機，並修正選單中含 `&` 的名稱。使用者已試用確認。結果見 [ARCHITECTURE.md](ARCHITECTURE.md#安全性)。
   - `build.rs` 加入 `/DEPENDENTLOADFLAG:0x800`，防止載入執行檔旁的假 DLL，已驗證。
   - 再依單一職責拆分：`host.rs` 拆出 `application.rs`，`video.rs` 拆出 `browser.rs`，`follow.rs` 拆出 `tabs.rs`，視窗的共用功能集中到 `window.rs`。檔案之間不再有循環依賴，重複的註解已移除，README 已更新。使用者已試用確認，包括跟隨背景分頁。檔案分工見 [ARCHITECTURE.md](ARCHITECTURE.md#模組)。
-- **進行中**（#45）：`ci.yml` 與新增的 `release.yml` 改為呼叫 `ShowXD/dev-workflows` 的共用流程，每次推送 `main` 都更新預覽版 `main-build`。執行檔檢查已在本機以 PowerShell 驗證，流程本身尚未在 GitHub 執行。
-- **下一步**：完成 #45，再確認交易日換日。全螢幕遊戲可測試時，再完成 #2。重啟 Explorer、變更縮放與主題，以及自動操作滑鼠前，需先告知使用者。
+- **已完成並合併**（#45，PR #46）：`ci.yml` 與新增的 `release.yml` 改為呼叫 `ShowXD/dev-workflows` 的共用流程，每次推送 `main` 都更新預覽版 `main-build`。PR 的測試、Semgrep 與 Gitleaks 已通過；合併後第一次發布成功，`main-build` 標籤指向 `747f62c`。尚未測試：下載並執行預覽版、手動執行。標籤 `v0.1.0`（2026-12-29，指向 `747f62c`）已發布正式 Release，使用者已確認附有 `barlens.exe`，尚未下載執行。共用的 `security.yml` 已固定工具版本。
+- **下一步**：確認交易日換日。全螢幕遊戲可測試時，再完成 #2。重啟 Explorer、變更縮放與主題，以及自動操作滑鼠前，需先告知使用者。
 
 ## 階段總覽
 
