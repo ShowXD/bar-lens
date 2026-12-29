@@ -122,7 +122,7 @@ Windows Platform（唯一含 unsafe 的層）
 | 選單與輸入 | `menu`、`tray`、`input`、`wheel`、`glyph` |
 | 走勢圖 | `chart`（計算內容）、`render`（繪圖）、`quotes`、`sessions`、`holidays` |
 | Fugle 行情 | `fugle`、`key`、`watchlist` |
-| 影片 | `video`（工作執行緒）、`browser`（瀏覽器程序）、`player`、`follow`（同步）、`tabs`（讀取分頁）、`media`、`youtube`、`twitch`（網址） |
+| 影片 | `video`（工作執行緒）、`browser`（瀏覽器程序）、`player`、`follow`（同步）、`tabs`（讀取分頁）、`media`、`sites`（各網站的共同介面）、`youtube`、`twitch` |
 | 位置 | `taskbar`（量測）、`layout`（純計算）、`placement`（使用者的選擇） |
 | Windows 共用功能 | `window`、`platform`、`automation`、`http`、`clipboard`、`autostart` |
 | 監看與測試工具 | `watchdog`、`dwm_probe` |
@@ -266,12 +266,18 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
   - 播放狀態、進度與控制使用系統媒體控制（[GlobalSystemMediaTransportControlsSession](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssession)）。它不提供網址 `[文件]`，因此另以 UI Automation 讀取網址列，再用標題比對是哪個分頁。背景分頁沒有網址列，無法讀取。
   - BarLens 的瀏覽器有自己的識別名稱，內含縮短後的設定檔資料夾名稱，可和使用者的瀏覽器區分 `[實測]`（E1，2026-12-24，Brave）。這是 Chromium 的內部格式，不是公開契約。
   - 接手：暫停原本的影片，再跳到相同進度，之後兩者無關。
-  - 選擇分頁：開啟選單時，由工作執行緒以 UI Automation 列出瀏覽器的 YouTube 分頁，最多等 0.5 秒，逾時就不列出。以分頁的類別名稱（`Tab`、`EdgeTab`、`BraveTab`）排除網頁內的分頁元件。Brave 的 5 個分頁都有名稱與不同的 runtime ID，但沒有任何屬性包含網址，列出約需 40 ms `[實測]`（E1，2026-12-28）。類別名稱不是公開契約；Chrome 的 `Tab` `[未驗證]`。
+  - 選擇分頁：開啟選單時，由工作執行緒以 UI Automation 列出瀏覽器的 YouTube 與 Twitch 分頁，最多等 0.5 秒，逾時就不列出。以分頁的類別名稱（`Tab`、`EdgeTab`、`BraveTab`）排除網頁內的分頁元件。Brave 的 5 個分頁都有名稱與不同的 runtime ID，但沒有任何屬性包含網址，列出約需 40 ms `[實測]`（E1，2026-12-28）。類別名稱不是公開契約；Chrome 的 `Tab` `[未驗證]`。
   - 固定分頁：以 runtime ID 記住選擇的分頁。背景分頁沒有網址，因此選擇時會切換到該分頁一次。之後比對標題的變化：
     - 分頁換了影片且在前面：讀取新網址並換過去。
     - 分頁在背景換了影片：BarLens 的視窗也跳到相同標題時沿用，否則等分頁回到前面。
     - 只有 BarLens 的視窗跳到別的影片：10 秒後回到原影片，每部影片只做一次，避免反覆跳轉。
     - 分頁移到另一個視窗後 runtime ID 可能改變，此時以唯一相同的標題重新找回 `[未驗證]`。
+  - Twitch 的差異 `[實測]`（E1，2026-12-29，Brave 與 Edge，未登入）：
+    - 直播的分頁標題是頻道名稱，媒體標題是實況標題，因此改用媒體資訊的演出者比對。演出者是「顯示名稱 (帳號)」，兩者相同時只有名稱。錄影和 YouTube 一樣以標題比對。這不是公開契約。
+    - 瀏覽目錄等其他頁面時，直播會縮到角落繼續播放，因此 BarLens 維持原本的頻道。
+    - 背景分頁只有標題，無法和目錄頁區分，所以選單也會列出這類分頁，選擇後才顯示沒有影片。
+    - 跟隨中的分頁換到沒有開台的頻道時不結束，等待下一個頻道；一開始就選擇這種頻道則顯示錯誤。
+    - BarLens 另外播放一份直播，兩邊的延遲與廣告可能不同 `[推論]`。揪團（Raid）轉台 `[未驗證]`。
   - 直播結束後的轉址（Live Redirect）是透過自動播放進行 `[文件]` [YouTube 說明](https://support.google.com/youtube/answer/10359590)，因此兩邊可能各自轉址；實際轉址時的行為 `[未驗證]`。
   - 限制：Windows 對每個瀏覽器只提供一個系統媒體項目，因此同一個瀏覽器有多個分頁在播放時，進度與暫停只能在該項目屬於固定的分頁時同步。
   - 跟隨：每 0.5 秒比對一次，進度相差超過 2 秒才跳轉。影片長度不同時不跳轉，因為其中一邊可能正在播廣告 `[推論]`。直播沒有長度，只同步播放與暫停。登入後開啟直播可能從頭播放 `[實測]`（E1，2026-12-24，Brave，一部直播），因此載入後以 UI Automation 按一次播放器的「直播」按鈕，回到即時畫面。

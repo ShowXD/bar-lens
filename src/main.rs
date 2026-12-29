@@ -28,6 +28,7 @@ mod preview;
 mod quotes;
 mod render;
 mod sessions;
+mod sites;
 mod tabs;
 mod taskbar;
 mod tray;

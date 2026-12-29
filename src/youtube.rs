@@ -24,8 +24,12 @@ pub fn is_youtube(address: &str) -> bool {
     HOSTS.contains(&split(address).0)
 }
 
-/// The identifier of the video that `address` shows.
-pub fn video_id(address: &str) -> Option<&str> {
+/// The link to the video that `address` shows, without its start.
+pub fn video(address: &str) -> Option<String> {
+    video_id(address).map(|id| format!("https://www.youtube.com/watch?v={id}"))
+}
+
+fn video_id(address: &str) -> Option<&str> {
     let (host, rest) = split(address);
     if !HOSTS.contains(&host) {
         return None;
@@ -49,7 +53,12 @@ pub fn video_id(address: &str) -> Option<&str> {
 
 /// The title of the video in the title of a page, a window or a tab. `None` for other pages.
 pub fn video_title(title: &str) -> Option<&str> {
-    let (title, _) = title.rsplit_once(" - YouTube")?;
+    title_before(title, " - YouTube")
+}
+
+/// The part before the name of the site.
+pub fn title_before<'a>(title: &'a str, site: &str) -> Option<&'a str> {
+    let (title, _) = title.rsplit_once(site)?;
     // The number of notifications comes first.
     let title = match title
         .strip_prefix('(')
@@ -60,15 +69,6 @@ pub fn video_title(title: &str) -> Option<&str> {
     };
     let title = title.trim();
     (!title.is_empty()).then_some(title)
-}
-
-pub fn link_at(video: &str, position: f64) -> String {
-    let seconds = position.max(0.0) as u64;
-    // A live stream would start at its beginning instead of now.
-    if seconds == 0 {
-        return format!("https://www.youtube.com/watch?v={video}");
-    }
-    format!("https://www.youtube.com/watch?v={video}&t={seconds}s")
 }
 
 #[cfg(test)]
@@ -115,12 +115,6 @@ mod tests {
         ] {
             assert_eq!(link(text), None, "{text}");
         }
-    }
-
-    #[test]
-    fn leaves_out_the_start_of_a_video() {
-        assert_eq!(link_at("a", 0.4), "https://www.youtube.com/watch?v=a");
-        assert_eq!(link_at("a", 5.9), "https://www.youtube.com/watch?v=a&t=5s");
     }
 
     #[test]

@@ -19,7 +19,7 @@ use crate::platform::post;
 use crate::player::Player;
 use crate::tabs::TabId;
 use crate::window;
-use crate::{twitch, youtube};
+use crate::{sites, twitch};
 
 const STEP_INTERVAL: Duration = Duration::from_millis(500);
 const COMMAND_DELAY: Duration = Duration::from_millis(200);
@@ -201,14 +201,14 @@ fn play(
         VideoChoice::Follow(tab) => {
             let (follower, video, position) = Follower::new(&automation, &media, tab)?;
             (
-                youtube::link_at(&video, position),
+                sites::link_at(&video, position),
                 Relation::Following(follower),
             )
         }
         VideoChoice::TakeOver => {
             let original = find_original(&automation, &media)?;
             (
-                youtube::link_at(&original.video, original.position),
+                sites::link_at(&original.video, original.position),
                 Relation::Takeover(Takeover::default()),
             )
         }
@@ -249,12 +249,7 @@ fn play(
 }
 
 fn copied_link(text: Option<&str>) -> Result<String> {
-    text.and_then(|text| {
-        youtube::link(text)
-            .map(Into::into)
-            .or_else(|| twitch::player_link(text))
-    })
-    .ok_or_else(|| {
+    text.and_then(sites::copied_link).ok_or_else(|| {
         Error::new(
             E_INVALIDARG,
             "找不到 YouTube 或 Twitch 的影片網址。請先複製影片網址。",
@@ -318,30 +313,37 @@ fn show(
             }
         }
         // Its page has no player at all while the channel is not live.
-        if player.is_twitch() && !has_played && start.elapsed() > TWITCH_START_TIMEOUT {
+        // The followed tab may show such a channel until the user opens another one.
+        let is_waiting = player.is_twitch()
+            && matches!(&relation, Relation::Following(follower) if follower.has_changed);
+        if player.is_twitch()
+            && !is_waiting
+            && !has_played
+            && start.elapsed() > TWITCH_START_TIMEOUT
+        {
             return Err(Error::new(
                 E_FAIL,
                 "Twitch 沒有開始播放。頻道可能沒有開台，或影片無法觀看。",
             ));
         }
         // Without a picture the user could neither see nor close the video.
-        if last.is_none() && start.elapsed() > PLAYER_SEARCH_TIMEOUT {
+        if last.is_none() && !is_waiting && start.elapsed() > PLAYER_SEARCH_TIMEOUT {
             return Err(Error::new(E_FAIL, "網頁上找不到影片播放器。"));
         }
-        if last.is_some() {
+        if last.is_some() || is_waiting {
             // A command can fail while a page changes, so the next round tries again.
             match step(relation, player.automation, media, browser.window) {
                 Ok(Change::None) => {}
                 Ok(Change::Video { video, position }) => {
                     println!("following another video");
-                    return Ok(Some(youtube::link_at(&video, position)));
+                    return Ok(Some(sites::link_at(&video, position)));
                 }
                 Ok(Change::Closed { position }) => {
                     println!("the followed video was closed");
                     let next = match (&relation, position) {
                         (Relation::Following(follower), Some(position)) => follower
                             .video()
-                            .map(|video| youtube::link_at(video, position)),
+                            .map(|video| sites::link_at(video, position)),
                         _ => None,
                     };
                     *relation = Relation::Independent;

@@ -16,8 +16,8 @@ use windows::core::{BSTR, Result};
 
 use crate::automation::ComApartment;
 use crate::browser::WINDOW_CLASS;
+use crate::sites;
 use crate::window::{self, class_name, extended_style, is_visible};
-use crate::youtube;
 
 /// The class names of the tabs in Chrome, Edge and Brave. Pages contain other tabs.
 const TAB_CLASSES: [&str; 3] = ["Tab", "EdgeTab", "BraveTab"];
@@ -124,7 +124,7 @@ impl Tab {
             return None;
         }
         let address = address(automation, self.window).ok()?;
-        youtube::video_id(&address).map(Into::into)
+        sites::video(&address)
     }
 }
 
@@ -161,13 +161,13 @@ pub fn all(automation: &IUIAutomation) -> Result<Vec<Tab>> {
     Ok(tabs)
 }
 
-/// The YouTube tabs of the user's browsers with the titles of their videos. Blocks, so the UI
+/// The tabs of the user's browsers with pages of the video sites, and their titles. Blocks, so the UI
 /// thread must not call it.
-pub fn youtube_tabs() -> Result<Vec<(TabId, String)>> {
+pub fn video_tabs() -> Result<Vec<(TabId, String)>> {
     let apartment = ComApartment::enter()?;
     let automation = apartment.automation()?;
     let found = all(&automation)?.into_iter().filter_map(|tab| {
-        let title = youtube::video_title(&tab.name().ok()?)?.to_owned();
+        let title = sites::title(&tab.name().ok()?)?.to_owned();
         Some((tab.id().ok()?, title))
     });
     Ok(found.collect())

@@ -42,6 +42,12 @@ impl MediaSession {
         Ok(properties.Title()?.to_string_lossy())
     }
 
+    /// The name of the channel.
+    pub fn artist(&self) -> Result<String> {
+        let properties = self.0.TryGetMediaPropertiesAsync()?.join()?;
+        Ok(properties.Artist()?.to_string_lossy())
+    }
+
     pub fn state(&self) -> Result<MediaState> {
         let playback = self.0.GetPlaybackInfo()?;
         let timeline = self.0.GetTimelineProperties()?;
