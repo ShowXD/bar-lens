@@ -9,9 +9,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindow, IsWindowVisible, KillTimer, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetParent,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-    WM_APP, WM_CLOSE, WM_INPUT, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WindowFromPoint,
+    WM_APP, WM_CANCELMODE, WM_CLOSE, WM_INPUT, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEWHEEL,
+    WM_NCACTIVATE, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    WindowFromPoint,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
@@ -778,6 +779,7 @@ impl Application {
             self.controller,
             has_video,
             self.controls,
+            self.overlay.as_ref().and_then(OverlayHost::browser),
             &submenus,
             self.previewed().is_some(),
             &mut |event| match event {
@@ -880,6 +882,9 @@ unsafe extern "system" fn controller_procedure(
         WM_CLOSE => {
             // SAFETY: Runs on the UI thread that owns the message loop.
             unsafe { PostQuitMessage(0) };
+            return LRESULT(0);
+        }
+        WM_CANCELMODE | WM_NCACTIVATE if wparam.0 == 0 && tray::should_stay_open() => {
             return LRESULT(0);
         }
         WM_SETTINGCHANGE => post(window, SETTINGS_CHANGED),

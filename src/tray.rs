@@ -18,13 +18,13 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CheckMenuItem, CreatePopupMenu, DestroyMenu, FindWindowExW,
-    GetCursorPos, GetMenuItemCount, GetMenuItemID, GetMenuState, HHOOK, HMENU, MENUINFO,
-    MENUITEMINFOW, MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MF_HILITE, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MIIM_BITMAP, MIM_STYLE, MNS_CHECKORBMP, MSG, MSGF_MENU,
-    MenuItemFromPoint, SM_CXSMICON, SetForegroundWindow, SetMenuInfo, SetMenuItemInfoW,
-    SetWindowsHookExW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    UnhookWindowsHookEx, WH_MSGFILTER, WM_APP, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    GetCursorPos, GetForegroundWindow, GetMenuItemCount, GetMenuItemID, GetMenuState,
+    GetWindowThreadProcessId, HHOOK, HMENU, MENUINFO, MENUITEMINFOW, MF_BYPOSITION, MF_CHECKED,
+    MF_GRAYED, MF_HILITE, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MIIM_BITMAP, MIM_STYLE,
+    MNS_CHECKORBMP, MSG, MSGF_MENU, MenuItemFromPoint, SM_CXSMICON, SetForegroundWindow,
+    SetMenuInfo, SetMenuItemInfoW, SetWindowsHookExW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, UnhookWindowsHookEx, WH_MSGFILTER, WM_APP, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 
@@ -413,6 +413,19 @@ fn set_symbol(menu: HMENU, index: u32, symbol: HBITMAP) -> Result<()> {
 thread_local! {
     /// Null unless `MenuFilter` exists.
     static OPEN_MENU: Cell<*mut OpenMenu<'static>> = const { Cell::new(null_mut()) };
+    /// The browser that plays the video while the menu is open.
+    static BROWSER: Cell<Option<HWND>> = const { Cell::new(None) };
+}
+
+/// Whether the open menu lost the keyboard focus only to the browser, which needs it for a moment
+/// to change the volume. Windows would close the menu.
+pub fn should_stay_open() -> bool {
+    // SAFETY: Validates the handles and returns 0 for a stale one. The browser can bring another of
+    // its windows to the front than the one with the video.
+    BROWSER.get().is_some_and(|browser| unsafe {
+        let thread = GetWindowThreadProcessId(browser, None);
+        thread != 0 && GetWindowThreadProcessId(GetForegroundWindow(), None) == thread
+    })
 }
 
 /// Lets `OpenMenu` see the messages of this thread's menu.
@@ -483,6 +496,7 @@ pub fn show_menu(
     window: HWND,
     has_video: bool,
     controls: Option<VideoControls>,
+    browser: Option<HWND>,
     submenus: &Submenus,
     is_previewing: bool,
     on_event: &mut dyn FnMut(MenuEvent),
@@ -620,7 +634,8 @@ pub fn show_menu(
             has_hidden_press: false,
         };
         let _filter = MenuFilter::new(&mut open)?;
-        TrackPopupMenu(
+        BROWSER.set(browser);
+        let choice = TrackPopupMenu(
             menu.0,
             TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
             pointer.x,
@@ -628,7 +643,9 @@ pub fn show_menu(
             None,
             window,
             None,
-        )
+        );
+        BROWSER.set(None);
+        choice
     };
     if let Some(index) = (choice.0 as usize).checked_sub(FIRST_WINDOW) {
         return Ok(Some(MenuChoice::Window(index)));

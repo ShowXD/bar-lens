@@ -178,6 +178,14 @@ impl OverlayHost {
         }
     }
 
+    /// The window of the browser that plays the video.
+    pub fn browser(&self) -> Option<HWND> {
+        match &self.source {
+            Source::Video(_) => Some(self.source.window()),
+            Source::Window(_) => None,
+        }
+    }
+
     /// Shows another part of the video, or another video in the same place.
     pub fn set_video(&mut self, video: VideoSource) -> Result<()> {
         let source = Source::Video(video);
