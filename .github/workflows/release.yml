@@ -1,0 +1,35 @@
+name: Release
+
+# Published like the other projects, see ShowXD/dev-workflows rust-windows-release.yml:
+#   push to main   -> replaces the pre-release "main-build"
+#   push a v* tag  -> checks the tag against Cargo.toml, then creates the Release
+#   manual run     -> artifact only
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  release:
+    uses: ShowXD/dev-workflows/.github/workflows/rust-windows-release.yml@main
+    with:
+      app-name: BarLens
+      exe-name: barlens.exe
+      verify: |
+        # PowerShell does not wait for a program without a console on its own.
+        $program = Start-Process $env:ASSET -ArgumentList '--version' -PassThru
+        $null = $program.Handle
+        if (-not $program.WaitForExit(30000)) { $program.Kill(); Write-Error 'barlens.exe did not end'; exit 1 }
+        if ($program.ExitCode -ne 0) { Write-Error "barlens.exe failed: $($program.ExitCode)"; exit 1 }
+        # Paths of the build stay in the program and must not name a person.
+        $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($env:ASSET))
+        $users = [regex]::Matches($text, 'C:\\Users\\([^\\]+)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+        if ($users | Where-Object { $_ -ne 'runneradmin' }) { Write-Error 'barlens.exe contains the name of a user'; exit 1 }
