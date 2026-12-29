@@ -11,7 +11,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_ClassNamePropertyId, UIA_InvokePatternId, UIA_RangeValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, PostMessageW, SetForegroundWindow, WM_KEYDOWN, WM_KEYUP,
+    GA_ROOT, GetAncestor, GetForegroundWindow, PostMessageW, SetForegroundWindow, WM_KEYDOWN,
+    WM_KEYUP,
 };
 use windows::core::{BSTR, Result};
 
@@ -137,8 +138,8 @@ impl<'a> Player<'a> {
     }
 
     fn has_focus(&self) -> bool {
-        // SAFETY: Has no preconditions.
-        unsafe { GetForegroundWindow() == self.browser }
+        // SAFETY: Has no preconditions. The page can be in the foreground instead of its window.
+        unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) == self.browser }
     }
 
     /// Runs `work`, which makes the browser take the keyboard focus, and gives the focus back.
