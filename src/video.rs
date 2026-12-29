@@ -19,14 +19,15 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow,
-    IsWindowVisible, LSFW_LOCK, LSFW_UNLOCK, LockSetForegroundWindow, PostMessageW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, LSFW_LOCK, LSFW_UNLOCK,
+    LockSetForegroundWindow, PostMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, Error, PCWSTR, Result};
 
-use crate::follow::{Change, Follower, Takeover, find_original};
+use crate::follow::{Change, Follower, TabId, Takeover, find_original};
 use crate::layout::Rect;
 use crate::media::{MediaControl, MediaSession};
 use crate::player::Player;
@@ -50,8 +51,8 @@ pub enum VideoChoice {
     Clipboard,
     /// Continue the video in the user's browser and pause it there.
     TakeOver,
-    /// Repeat without sound what the user's browser plays.
-    Follow,
+    /// Repeat without sound what this tab of the user's browser shows.
+    Follow(TabId),
     /// Play nothing, but open the video browser so that the user can sign in and add extensions.
     SetUp,
 }
@@ -216,21 +217,23 @@ fn play(
     let automation: IUIAutomation =
         unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }?;
     let media = MediaControl::new()?;
-    let original = match request.choice {
-        VideoChoice::TakeOver | VideoChoice::Follow => Some(find_original(&automation, &media)?),
-        _ => None,
-    };
-    let (mut link, mut relation) = match (&request.choice, &original) {
-        (VideoChoice::Follow, Some(original)) => (
-            youtube::link_at(&original.video, original.position),
-            Relation::Following(Follower::new(original)),
-        ),
-        (_, Some(original)) => (
-            youtube::link_at(&original.video, original.position),
-            Relation::Takeover(Takeover::default()),
-        ),
-        (VideoChoice::Link(text), None) => (youtube_link(Some(text))?, Relation::Independent),
-        (_, None) => {
+    let (mut link, mut relation) = match &request.choice {
+        VideoChoice::Follow(tab) => {
+            let (follower, video, position) = Follower::new(&automation, &media, tab)?;
+            (
+                youtube::link_at(&video, position),
+                Relation::Following(follower),
+            )
+        }
+        VideoChoice::TakeOver => {
+            let original = find_original(&automation, &media)?;
+            (
+                youtube::link_at(&original.video, original.position),
+                Relation::Takeover(Takeover::default()),
+            )
+        }
+        VideoChoice::Link(text) => (youtube_link(Some(text))?, Relation::Independent),
+        VideoChoice::Clipboard | VideoChoice::SetUp => {
             let text = tray::clipboard_text()?;
             (youtube_link(text.as_deref())?, Relation::Independent)
         }
@@ -327,7 +330,7 @@ fn show(
         }
         if last.is_some() {
             // A command can fail while a page changes, so the next round tries again.
-            match step(relation, automation, media) {
+            match step(relation, automation, media, browser.window) {
                 Ok(Change::None) => {}
                 Ok(Change::Video { video, position }) => {
                     println!("following another video");
@@ -336,9 +339,9 @@ fn show(
                 Ok(Change::Closed { position }) => {
                     println!("the followed video was closed");
                     let next = match (&relation, position) {
-                        (Relation::Following(follower), Some(position)) => {
-                            Some(youtube::link_at(follower.video(), position))
-                        }
+                        (Relation::Following(follower), Some(position)) => follower
+                            .video()
+                            .map(|video| youtube::link_at(video, position)),
                         _ => None,
                     };
                     *relation = Relation::Independent;
@@ -421,6 +424,7 @@ fn step(
     relation: &mut Relation,
     automation: &IUIAutomation,
     media: &MediaControl,
+    window: HWND,
 ) -> Result<Change> {
     match relation {
         Relation::Independent => {}
@@ -430,7 +434,13 @@ fn step(
                 *relation = Relation::Independent;
             }
         }
-        Relation::Following(follower) => return follower.step(automation, media),
+        Relation::Following(follower) => {
+            let mut title = [0u16; 512];
+            // SAFETY: The buffer is valid. GetWindowTextW reads a stored copy, so it does not wait.
+            let length = unsafe { GetWindowTextW(window, &mut title) };
+            let title = String::from_utf16_lossy(&title[..length.max(0) as usize]);
+            return follower.step(automation, media, &title);
+        }
     }
     Ok(Change::None)
 }
