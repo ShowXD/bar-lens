@@ -48,8 +48,8 @@
   - `build.rs` 加入 `/DEPENDENTLOADFLAG:0x800`，防止載入執行檔旁的假 DLL，已驗證。
   - 再依單一職責拆分：`host.rs` 拆出 `application.rs`，`video.rs` 拆出 `browser.rs`，`follow.rs` 拆出 `tabs.rs`，視窗的共用功能集中到 `window.rs`。檔案之間不再有循環依賴，重複的註解已移除，README 已更新。使用者已試用確認，包括跟隨背景分頁。檔案分工見 [ARCHITECTURE.md](ARCHITECTURE.md#模組)。
 - **已完成並合併**（#45，PR #46）：`ci.yml` 與新增的 `release.yml` 改為呼叫 `ShowXD/dev-workflows` 的共用流程，每次推送 `main` 都更新預覽版 `main-build`。PR 的測試、Semgrep 與 Gitleaks 已通過；合併後第一次發布成功，`main-build` 標籤指向 `747f62c`。手動執行只產生 artifact，不更新 `main-build`，使用者已在 `16bbaa1` 確認（2026-12-29）。尚未測試：下載並執行預覽版。標籤 `v0.1.0`（2026-12-29，指向 `747f62c`）已發布正式 Release，使用者已確認附有 `barlens.exe`，尚未下載執行。共用的 `security.yml` 已固定工具版本。
-- **已實作，等待使用者試用**（#48）：從剪貼簿播放 Twitch 直播與錄影，支援暫停、靜音、音量與錄影進度。自動測試與隔離環境的測試通過。跟隨或接手瀏覽器中的 Twitch 分頁不在這次範圍。
-- **下一步**：使用者試用 #48。之後評估動畫瘋、Netflix 與 Disney+ 能否以「預覽視窗」顯示。全螢幕遊戲可測試時，再完成 #2。重啟 Explorer、變更縮放與主題，以及自動操作滑鼠前，需先告知使用者。
+- **已實作並驗證**（#48）：從剪貼簿播放 Twitch 直播與錄影，支援暫停、靜音、音量與錄影進度。自動測試與隔離環境的測試通過，使用者試用後回報正常。跟隨或接手瀏覽器中的 Twitch 分頁不在這次範圍。
+- **下一步**：合併 #48。之後評估動畫瘋、Netflix 與 Disney+ 能否以「預覽視窗」顯示。全螢幕遊戲可測試時，再完成 #2。重啟 Explorer、變更縮放與主題，以及自動操作滑鼠前，需先告知使用者。
 
 ## 階段總覽
 
