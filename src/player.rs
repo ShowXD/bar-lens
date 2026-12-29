@@ -1,6 +1,7 @@
-//! Finds YouTube's player in the window of the video browser and controls it.
+//! Finds the player of YouTube or Twitch in the window of the video browser and controls it.
 
-use std::time::Duration;
+use std::cell::Cell;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -8,7 +9,8 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     IUIAutomation, IUIAutomationCondition, IUIAutomationElement, IUIAutomationInvokePattern,
     IUIAutomationRangeValuePattern, PropertyConditionFlags_MatchSubstring, TreeScope_Descendants,
-    UIA_ClassNamePropertyId, UIA_InvokePatternId, UIA_RangeValuePatternId,
+    UIA_AutomationIdPropertyId, UIA_ClassNamePropertyId, UIA_InvokePatternId, UIA_NamePropertyId,
+    UIA_PROPERTY_ID, UIA_RangeValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, GetForegroundWindow, PostMessageW, SetForegroundWindow, WM_KEYDOWN,
@@ -17,10 +19,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BSTR, Result};
 
 use crate::layout::Rect;
+use crate::twitch;
 use crate::window::client_area;
 
 /// How long the page needs to handle the keys.
 const FOCUS_DURATION: Duration = Duration::from_millis(80);
+/// How long the page may take to show its controls.
+const CONTROLS_TIMEOUT: Duration = Duration::from_millis(1000);
 /// How much one key press changes the volume, in percent.
 const VOLUME_STEP: i32 = 5;
 
@@ -47,10 +52,21 @@ const QUIETER: Key = Key {
 
 pub struct Player<'a> {
     browser: HWND,
-    automation: &'a IUIAutomation,
+    pub automation: &'a IUIAutomation,
     player: IUIAutomationCondition,
-    live_button: IUIAutomationCondition,
     volume_slider: IUIAutomationCondition,
+    site: Site,
+}
+
+enum Site {
+    YouTube {
+        live_button: IUIAutomationCondition,
+    },
+    Twitch {
+        mute_button: IUIAutomationCondition,
+        /// The slider only exists while the page shows its controls.
+        volume: Cell<u8>,
+    },
 }
 
 impl<'a> Player<'a> {
@@ -59,13 +75,43 @@ impl<'a> Player<'a> {
             browser,
             automation,
             player: has_class(automation, "html5-video-player")?,
-            live_button: has_class(automation, "ytp-live-badge")?,
             volume_slider: has_class(automation, "ytp-volume-panel")?,
+            site: Site::YouTube {
+                live_button: has_class(automation, "ytp-live-badge")?,
+            },
         })
+    }
+
+    /// For Twitch's page that shows nothing but the player.
+    pub fn new_twitch(browser: HWND, automation: &'a IUIAutomation) -> Result<Self> {
+        Ok(Self {
+            browser,
+            automation,
+            // The element around the whole page.
+            player: contains(automation, UIA_AutomationIdPropertyId, "root")?,
+            volume_slider: contains(
+                automation,
+                UIA_AutomationIdPropertyId,
+                "player-volume-slider",
+            )?,
+            site: Site::Twitch {
+                // The rest of the name depends on the language.
+                mute_button: contains(automation, UIA_NamePropertyId, "(m)")?,
+                volume: Cell::new(twitch::START_VOLUME),
+            },
+        })
+    }
+
+    pub fn is_twitch(&self) -> bool {
+        matches!(self.site, Site::Twitch { .. })
     }
 
     /// The visible part of the player, relative to the browser's client area.
     pub fn area(&self) -> Result<Rect> {
+        if let Site::Twitch { mute_button, .. } = &self.site {
+            // The page is there before the player.
+            self.find(mute_button)?;
+        }
         let player = self.area_of(&self.player)?;
         let client = client_area(self.browser)?;
         Ok(Rect {
@@ -78,7 +124,10 @@ impl<'a> Player<'a> {
 
     /// Presses the button for it, and returns whether the video already was there.
     pub fn go_to_live_edge(&self) -> Result<bool> {
-        let button = self.find(&self.live_button)?;
+        let Site::YouTube { live_button } = &self.site else {
+            return Ok(true);
+        };
+        let button = self.find(live_button)?;
         // YouTube disables the button at the live edge.
         // SAFETY: The element belongs to this thread.
         if !unsafe { button.CurrentIsEnabled() }?.as_bool() {
@@ -91,23 +140,73 @@ impl<'a> Player<'a> {
 
     /// From 0 to 100. A muted player reports 0.
     pub fn volume(&self) -> Result<u8> {
+        if let Site::Twitch { volume, .. } = &self.site {
+            return Ok(volume.get());
+        }
+        volume_of(&self.slider()?)
+    }
+
+    fn slider(&self) -> Result<IUIAutomationRangeValuePattern> {
         let slider = self.find(&self.volume_slider)?;
-        // SAFETY: The interfaces belong to this thread.
-        let volume = unsafe {
-            slider
-                .GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)?
-                .CurrentValue()
-        }?;
-        Ok(volume.clamp(0.0, 100.0) as u8)
+        // SAFETY: The element belongs to this thread.
+        unsafe { slider.GetCurrentPatternAs(UIA_RangeValuePatternId) }
     }
 
     pub fn toggle_mute(&self) -> Result<()> {
+        if let Site::Twitch {
+            mute_button,
+            volume,
+        } = &self.site
+        {
+            return self.with_twitch_slider(mute_button, volume, |_| {
+                self.post(WM_KEYDOWN, MUTE)?;
+                self.post(WM_KEYUP, MUTE)
+            });
+        }
         self.type_keys(MUTE, 1)
+    }
+
+    /// Runs `change` while Twitch shows its controls, and keeps the volume that follows from it.
+    fn with_twitch_slider(
+        &self,
+        mute_button: &IUIAutomationCondition,
+        volume: &Cell<u8>,
+        change: impl FnOnce(&IUIAutomationRangeValuePattern) -> Result<()>,
+    ) -> Result<()> {
+        self.borrow_focus(|| {
+            // The focus on one of its controls makes the page show all of them.
+            // SAFETY: The element belongs to this thread.
+            unsafe { self.find(mute_button)?.SetFocus() }?;
+            let start = Instant::now();
+            let slider = loop {
+                match self.slider() {
+                    Err(_) if start.elapsed() < CONTROLS_TIMEOUT => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    slider => break slider?,
+                }
+            };
+            change(&slider)?;
+            std::thread::sleep(FOCUS_DURATION);
+            volume.set(volume_of(&slider)?);
+            Ok(())
+        })
     }
 
     /// Reaches `volume` in the steps of the player. Mutes it instead of setting 0, because
     /// `volume` could not tell the two apart.
     pub fn set_volume(&self, volume: u8) -> Result<()> {
+        if let Site::Twitch {
+            mute_button,
+            volume: known,
+        } = &self.site
+        {
+            return self.with_twitch_slider(mute_button, known, |slider| {
+                // The slider reports percent, but it takes a fraction.
+                // SAFETY: The interface belongs to this thread.
+                unsafe { slider.SetValue(f64::from(volume) / 100.0) }
+            });
+        }
         let is_silent = i32::from(volume) < VOLUME_STEP;
         if is_silent != (self.volume()? == 0) {
             self.toggle_mute()?;
@@ -209,6 +308,12 @@ impl<'a> Player<'a> {
     }
 }
 
+fn volume_of(slider: &IUIAutomationRangeValuePattern) -> Result<u8> {
+    // SAFETY: The interface belongs to this thread.
+    let volume = unsafe { slider.CurrentValue() }?;
+    Ok(volume.clamp(0.0, 100.0) as u8)
+}
+
 fn press(button: &IUIAutomationElement) -> Result<()> {
     // SAFETY: The interfaces belong to this thread.
     unsafe {
@@ -220,11 +325,19 @@ fn press(button: &IUIAutomationElement) -> Result<()> {
 
 /// Chromium exposes the CSS class list of an element as its class name.
 fn has_class(automation: &IUIAutomation, class: &str) -> Result<IUIAutomationCondition> {
+    contains(automation, UIA_ClassNamePropertyId, class)
+}
+
+fn contains(
+    automation: &IUIAutomation,
+    property: UIA_PROPERTY_ID,
+    text: &str,
+) -> Result<IUIAutomationCondition> {
     // SAFETY: `automation` belongs to this thread.
     unsafe {
         automation.CreatePropertyConditionEx(
-            UIA_ClassNamePropertyId,
-            &VARIANT::from(BSTR::from(class)),
+            property,
+            &VARIANT::from(BSTR::from(text)),
             PropertyConditionFlags_MatchSubstring,
         )
     }

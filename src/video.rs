@@ -19,12 +19,14 @@ use crate::platform::post;
 use crate::player::Player;
 use crate::tabs::TabId;
 use crate::window;
-use crate::youtube;
+use crate::{twitch, youtube};
 
 const STEP_INTERVAL: Duration = Duration::from_millis(500);
 const COMMAND_DELAY: Duration = Duration::from_millis(200);
 const PLAYER_SEARCH_INTERVAL: Duration = Duration::from_secs(2);
 const PLAYER_SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long Twitch may take to play something. A channel that is not live never does.
+const TWITCH_START_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub enum VideoChoice {
     Link(String),
@@ -210,10 +212,10 @@ fn play(
                 Relation::Takeover(Takeover::default()),
             )
         }
-        VideoChoice::Link(text) => (youtube_link(Some(text))?, Relation::Independent),
+        VideoChoice::Link(text) => (copied_link(Some(text))?, Relation::Independent),
         VideoChoice::Clipboard | VideoChoice::SetUp => {
             let text = clipboard::text()?;
-            (youtube_link(text.as_deref())?, Relation::Independent)
+            (copied_link(text.as_deref())?, Relation::Independent)
         }
     };
     loop {
@@ -222,10 +224,15 @@ fn play(
         // Released once the player is found, because the browser is ready by then.
         let focus_lock = FocusLock::acquire();
         let browser = Browser::start(&executable, &profile, &link, is_muted, &wait)?;
+        let player = if twitch::is_player(&link) {
+            Player::new_twitch(browser.window, &automation)?
+        } else {
+            Player::new(browser.window, &automation)?
+        };
         let next = show(
             &browser,
+            &player,
             focus_lock,
-            &automation,
             &media,
             &mut relation,
             commands,
@@ -241,23 +248,31 @@ fn play(
     }
 }
 
-fn youtube_link(text: Option<&str>) -> Result<String> {
-    text.and_then(youtube::link)
-        .map(Into::into)
-        .ok_or_else(|| Error::new(E_INVALIDARG, "找不到 YouTube 影片網址。請先複製影片網址。"))
+fn copied_link(text: Option<&str>) -> Result<String> {
+    text.and_then(|text| {
+        youtube::link(text)
+            .map(Into::into)
+            .or_else(|| twitch::player_link(text))
+    })
+    .ok_or_else(|| {
+        Error::new(
+            E_INVALIDARG,
+            "找不到 YouTube 或 Twitch 的影片網址。請先複製影片網址。",
+        )
+    })
 }
 
 /// Shows the video until another one should be played, and returns the link to that one.
 fn show(
     browser: &Browser,
+    player: &Player,
     mut focus_lock: Option<FocusLock>,
-    automation: &IUIAutomation,
     media: &MediaControl,
     relation: &mut Relation,
     commands: &Receiver<VideoCommand>,
     report: impl Fn(VideoEvent),
 ) -> Result<Option<String>> {
-    let player = Player::new(browser.window, automation)?;
+    let mut has_played = false;
     let mut is_at_live_edge = false;
     let mut has_sound = false;
     let mut volume = None;
@@ -302,13 +317,20 @@ fn show(
                 }
             }
         }
+        // Its page has no player at all while the channel is not live.
+        if player.is_twitch() && !has_played && start.elapsed() > TWITCH_START_TIMEOUT {
+            return Err(Error::new(
+                E_FAIL,
+                "Twitch 沒有開始播放。頻道可能沒有開台，或影片無法觀看。",
+            ));
+        }
         // Without a picture the user could neither see nor close the video.
         if last.is_none() && start.elapsed() > PLAYER_SEARCH_TIMEOUT {
             return Err(Error::new(E_FAIL, "網頁上找不到影片播放器。"));
         }
         if last.is_some() {
             // A command can fail while a page changes, so the next round tries again.
-            match step(relation, automation, media, browser.window) {
+            match step(relation, player.automation, media, browser.window) {
                 Ok(Change::None) => {}
                 Ok(Change::Video { video, position }) => {
                     println!("following another video");
@@ -334,6 +356,7 @@ fn show(
             let state = controlled_session(relation, media)
                 .and_then(|session| session.map(|session| session.state()).transpose());
             let state = state.ok().flatten();
+            has_played |= state.is_some();
             let controls = VideoControls {
                 is_playing: state.is_some_and(|state| state.is_playing),
                 has_sound: !browser.is_muted,
@@ -349,7 +372,7 @@ fn show(
         }
         match commands.recv_timeout(STEP_INTERVAL) {
             Ok(command) => {
-                if let Err(error) = execute(command, &player, relation, media) {
+                if let Err(error) = execute(command, player, relation, media) {
                     eprintln!("cannot control the video: {error}");
                 }
                 // The page needs a moment before it reports the new state. Not `pause`, which would

@@ -31,6 +31,7 @@ mod sessions;
 mod tabs;
 mod taskbar;
 mod tray;
+mod twitch;
 mod video;
 mod watchdog;
 mod watchlist;
