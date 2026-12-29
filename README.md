@@ -63,6 +63,8 @@ BarLens Desktop 是獨立的 Rust 原生應用程式，不需要瀏覽器擴充�
 cargo build --release
 ```
 
+推送到 `main` 時，GitHub Actions 會建置執行檔並更新預覽版 `main-build`；推送與 `Cargo.toml` 版本相同的 `v*` 標籤時會建立正式版本。
+
 提交變更前的檢查：
 
 ```powershell
