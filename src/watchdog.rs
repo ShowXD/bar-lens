@@ -13,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::Result;
 
-use crate::host::CONTROLLER_CLASS;
+use crate::window::CONTROLLER_CLASS;
 
 const CHECK_INTERVAL: Duration = Duration::from_millis(500);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);

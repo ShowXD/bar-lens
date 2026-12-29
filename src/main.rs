@@ -1,8 +1,12 @@
 // Otherwise the automatic start would open a console. Its output can still be redirected.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod application;
+mod automation;
 mod autostart;
+mod browser;
 mod chart;
+mod clipboard;
 mod control_bar;
 mod dwm_probe;
 mod follow;
@@ -15,6 +19,7 @@ mod input;
 mod key;
 mod layout;
 mod media;
+mod menu;
 mod overlay;
 mod placement;
 mod platform;
@@ -23,12 +28,14 @@ mod preview;
 mod quotes;
 mod render;
 mod sessions;
+mod tabs;
 mod taskbar;
 mod tray;
 mod video;
 mod watchdog;
 mod watchlist;
 mod wheel;
+mod window;
 mod youtube;
 
 use std::process::ExitCode;
@@ -62,13 +69,13 @@ fn main() -> ExitCode {
     let outcome = if has_flag("--probe-dwm") {
         dwm_probe::run()
     } else if let Some(url) = value_of("--video") {
-        host::run(Some(VideoRequest {
+        application::run(Some(VideoRequest {
             choice: VideoChoice::Link(url.into()),
             browser: value_of("--browser").map(Into::into),
             is_muted: has_flag("--mute"),
         }))
     } else {
-        host::run(None)
+        application::run(None)
     };
     if let Err(error) = outcome {
         eprintln!("BarLens stopped: {error}");

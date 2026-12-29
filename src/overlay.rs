@@ -4,23 +4,22 @@ use windows::Win32::Graphics::Dwm::{
     DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DwmRegisterThumbnail, DwmUnregisterThumbnail,
     DwmUpdateThumbnailProperties,
 };
-use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, HWND_TOPMOST, MA_NOACTIVATE, PostMessageW,
-    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer,
-    SetWindowPos, ShowWindow, USER_DEFAULT_SCREEN_DPI, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-    WM_CLOSE, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    DefWindowProcW, HWND_TOPMOST, MA_NOACTIVATE, PostMessageW, SW_HIDE, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SetWindowPos, ShowWindow, USER_DEFAULT_SCREEN_DPI, WM_APP, WM_CLOSE,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONUP, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{Error, PCWSTR, Result, w};
+use windows::core::{PCWSTR, Result, w};
 
 use crate::control_bar::{self, Control};
-use crate::host::{WidgetHost, Window, post};
+use crate::host::WidgetHost;
 use crate::layout::{Rect, to_pixels};
+use crate::platform::{post, start_timer};
 use crate::preview::{self, SourceStatus, WindowSource};
 use crate::taskbar::{self, Taskbar};
 use crate::video::{VideoControls, VideoSource};
+use crate::window::{self, Window, client_area, to_rect, window_rect};
 
 /// Lets the notice below the last picture of a minimized window show through.
 const MINIMIZED_OPACITY: u8 = 90;
@@ -77,41 +76,6 @@ impl Drop for Thumbnail {
     }
 }
 
-pub fn create_window(
-    class: PCWSTR,
-    extended_style: WINDOW_EX_STYLE,
-    style: WINDOW_STYLE,
-    area: Rect,
-    owner: Option<HWND>,
-) -> Result<Window> {
-    // SAFETY: The class is registered and `owner` is validated by the system.
-    unsafe {
-        let window = Window(CreateWindowExW(
-            extended_style,
-            class,
-            w!("BarLens"),
-            style,
-            area.left,
-            area.top,
-            area.width(),
-            area.height(),
-            owner,
-            None,
-            Some(GetModuleHandleW(None)?.into()),
-            None,
-        )?);
-        let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
-        Ok(window)
-    }
-}
-
-pub fn client_area(window: HWND) -> Result<RECT> {
-    let mut area = RECT::default();
-    // SAFETY: `area` is a valid output pointer.
-    unsafe { GetClientRect(window, &mut area) }?;
-    Ok(area)
-}
-
 #[derive(Clone, Copy)]
 pub enum Source {
     Video(VideoSource),
@@ -142,20 +106,10 @@ pub struct OverlayHost {
 
 impl OverlayHost {
     pub fn new(source: Source) -> Result<Self> {
-        let nowhere = Rect {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
         let style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        let window = create_window(OVERLAY_CLASS, style, WS_POPUP, nowhere, None)?;
-        // SAFETY: The timer belongs to our window and has no callback.
-        if unsafe { SetTimer(Some(window.0), 1, REFRESH_INTERVAL_MILLISECONDS, None) } == 0 {
-            return Err(Error::from_thread());
-        }
+        let window = Window::new(OVERLAY_CLASS, style, WS_POPUP, Rect::default(), None)?;
+        start_timer(window.0, 1, REFRESH_INTERVAL_MILLISECONDS)?;
         Ok(Self {
-            // `show` registers it.
             thumbnail: None,
             window,
             source,
@@ -226,13 +180,7 @@ impl OverlayHost {
         if status == SourceStatus::Available {
             self.window_area = client_area(source.window())?;
         }
-        let whole = client_area(self.window.0)?;
-        let whole = Rect {
-            left: 0,
-            top: 0,
-            right: whole.right,
-            bottom: whole.bottom,
-        };
+        let whole = to_rect(client_area(self.window.0)?);
         let thumbnail = match self.thumbnail.take() {
             Some(thumbnail) => thumbnail,
             None => Thumbnail::register(self.window.0, source.window())?,
@@ -277,7 +225,7 @@ impl WidgetHost for OverlayHost {
             self.hide();
             return Ok(());
         }
-        let bounds = taskbar::window_rect(window)?;
+        let bounds = window_rect(window)?;
         let mut area = Rect {
             left: bounds.left + area.left,
             top: bounds.top + area.top,
@@ -315,19 +263,7 @@ impl WidgetHost for OverlayHost {
 }
 
 pub fn register_class() -> Result<()> {
-    let class = WNDCLASSW {
-        lpfnWndProc: Some(procedure),
-        // SAFETY: Both calls take constants and return handles that need no cleanup.
-        hInstance: unsafe { GetModuleHandleW(None)? }.into(),
-        hbrBackground: HBRUSH(unsafe { GetStockObject(BLACK_BRUSH) }.0),
-        lpszClassName: OVERLAY_CLASS,
-        ..Default::default()
-    };
-    // SAFETY: The class name is static and the procedure matches the required signature.
-    if unsafe { RegisterClassW(&class) } == 0 {
-        return Err(Error::from_thread());
-    }
-    Ok(())
+    window::register_class(OVERLAY_CLASS, procedure)
 }
 
 unsafe extern "system" fn procedure(

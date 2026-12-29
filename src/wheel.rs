@@ -37,7 +37,8 @@ impl Wheel {
         }
     }
 
-    /// How many instruments to go forward. Turning the wheel towards the user is negative, and goes forward like in a list.
+    /// How many instruments to go forward. Turning the wheel towards the user is negative, and goes
+    /// forward like in a list.
     pub fn turn(&mut self, amount: i32) -> isize {
         self.rest += amount;
         let notches = self.rest / NOTCH;

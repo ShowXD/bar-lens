@@ -1,5 +1,5 @@
-//! Quotes of the weighted index and of stocks from Fugle, with the user's own key. See ARCHITECTURE.md for the
-//! limits and the terms.
+//! Quotes of the weighted index and of stocks from Fugle, with the user's own key. See
+//! ARCHITECTURE.md for the limits and the terms.
 
 use std::borrow::Cow;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};

@@ -1,28 +1,14 @@
 //! Finds the YouTube video in the user's browser and keeps the one in BarLens in step with it.
-//! Addresses and titles are private: use them only here and never log them.
+//! What `tabs` says about privacy applies here, too.
 
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::Win32::System::Ole::{
-    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetUBound, SafeArrayUnaccessData,
-};
-use windows::Win32::System::Variant::VARIANT;
-use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationSelectionItemPattern,
-    IUIAutomationValuePattern, PropertyConditionFlags_MatchSubstring, TreeScope_Descendants,
-    UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_SelectionItemPatternId,
-    UIA_TabItemControlTypeId, UIA_ValuePatternId,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowTextW, IsWindowVisible,
-    WS_EX_TOOLWINDOW,
-};
-use windows::core::{BOOL, BSTR, Error, Result};
+use windows::Win32::Foundation::E_FAIL;
+use windows::Win32::UI::Accessibility::IUIAutomation;
+use windows::core::{Error, Result};
 
 use crate::media::{MediaControl, MediaSession, MediaState};
-use crate::taskbar::ComApartment;
+use crate::tabs::{self, Tab, TabId};
 use crate::youtube;
 
 /// Smaller differences are not worth the interruption of a jump.
@@ -37,175 +23,6 @@ const CLOSED_AFTER: Duration = Duration::from_secs(3);
 const GO_BACK_AFTER: Duration = Duration::from_secs(10);
 const ADDRESS_DELAY: Duration = Duration::from_millis(500);
 
-struct ActiveTab {
-    title: String,
-    address: String,
-}
-
-/// The windows of the user's browsers with their titles.
-fn browser_windows() -> Result<Vec<(HWND, String)>> {
-    unsafe extern "system" fn visit(window: HWND, windows: LPARAM) -> BOOL {
-        // SAFETY: `windows` points to the vector below, which outlives EnumWindows.
-        let windows = unsafe { &mut *(windows.0 as *mut Vec<(HWND, String)>) };
-        let mut class = [0u16; 64];
-        let mut title = [0u16; 512];
-        // SAFETY: Both output buffers are valid. For other processes GetWindowTextW reads a stored
-        // copy and does not wait for them.
-        let (class_length, title_length, style, is_visible) = unsafe {
-            (
-                GetClassNameW(window, &mut class),
-                GetWindowTextW(window, &mut title),
-                GetWindowLongPtrW(window, GWL_EXSTYLE) as u32,
-                IsWindowVisible(window).as_bool(),
-            )
-        };
-        let class = String::from_utf16_lossy(&class[..class_length.max(0) as usize]);
-        // BarLens turns its own browser window into a tool window.
-        if is_visible && class == "Chrome_WidgetWin_1" && style & WS_EX_TOOLWINDOW.0 == 0 {
-            let title = String::from_utf16_lossy(&title[..title_length.max(0) as usize]);
-            windows.push((window, title));
-        }
-        true.into()
-    }
-    let mut windows: Vec<(HWND, String)> = Vec::new();
-    // SAFETY: The callback only uses `windows` during this call.
-    unsafe { EnumWindows(Some(visit), LPARAM(&raw mut windows as isize)) }?;
-    Ok(windows)
-}
-
-/// The text in the address bar. Windows of other programs have none, which is an error here.
-fn address(automation: &IUIAutomation, window: HWND) -> Result<String> {
-    // SAFETY: `automation` belongs to this thread. A stale window makes the call fail.
-    unsafe {
-        let is_address_bar = automation.CreatePropertyConditionEx(
-            UIA_ClassNamePropertyId,
-            &VARIANT::from(BSTR::from("OmniboxView")),
-            PropertyConditionFlags_MatchSubstring,
-        )?;
-        let address = automation
-            .ElementFromHandle(window)?
-            .FindFirst(TreeScope_Descendants, &is_address_bar)?
-            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)?
-            .CurrentValue()?;
-        Ok(String::from_utf16_lossy(&address))
-    }
-}
-
-/// The active tab of every browser window. Other tabs do not show their address anywhere.
-fn active_tabs(automation: &IUIAutomation) -> Result<Vec<ActiveTab>> {
-    let mut tabs = Vec::new();
-    for (window, title) in browser_windows()? {
-        if let Ok(address) = address(automation, window) {
-            tabs.push(ActiveTab { title, address });
-        }
-    }
-    Ok(tabs)
-}
-
-/// The class names of the tabs in Chrome, Edge and Brave. Pages contain other tabs.
-const TAB_CLASSES: [&str; 3] = ["Tab", "EdgeTab", "BraveTab"];
-
-/// Identifies a tab as long as it stays in its window.
-pub type TabId = Vec<i32>;
-
-struct Tab {
-    window: HWND,
-    element: IUIAutomationElement,
-}
-
-impl Tab {
-    /// Also contains what the browser says about the tab, such as its memory usage.
-    fn name(&self) -> Result<String> {
-        // SAFETY: The element belongs to this thread. It reports an error once the tab is gone.
-        unsafe { self.element.CurrentName() }.map(|name| String::from_utf16_lossy(&name))
-    }
-
-    fn id(&self) -> Result<TabId> {
-        // SAFETY: Windows returns an array of 32-bit integers with one dimension, which is locked
-        // while it is read and destroyed once.
-        unsafe {
-            let array = self.element.GetRuntimeId()?;
-            let mut numbers = std::ptr::null_mut();
-            let id = SafeArrayGetUBound(array, 1).and_then(|last| {
-                SafeArrayAccessData(array, &mut numbers)?;
-                let id = std::slice::from_raw_parts(numbers.cast::<i32>(), last as usize + 1);
-                let id = id.to_vec();
-                SafeArrayUnaccessData(array)?;
-                Ok(id)
-            });
-            SafeArrayDestroy(array)?;
-            id
-        }
-    }
-
-    fn selection(&self) -> Result<IUIAutomationSelectionItemPattern> {
-        // SAFETY: As above.
-        unsafe { self.element.GetCurrentPatternAs(UIA_SelectionItemPatternId) }
-    }
-
-    fn is_active(&self) -> bool {
-        // SAFETY: As above.
-        self.selection()
-            .and_then(|selection| unsafe { selection.CurrentIsSelected() })
-            .is_ok_and(|is_selected| is_selected.as_bool())
-    }
-
-    /// The video in the tab. `None` while the tab is in the background.
-    fn video(&self, automation: &IUIAutomation) -> Option<String> {
-        if !self.is_active() {
-            return None;
-        }
-        let address = address(automation, self.window).ok()?;
-        youtube::video_id(&address).map(Into::into)
-    }
-}
-
-fn tabs(automation: &IUIAutomation) -> Result<Vec<Tab>> {
-    // SAFETY: `automation` belongs to this thread.
-    let is_tab = unsafe {
-        automation.CreatePropertyCondition(
-            UIA_ControlTypePropertyId,
-            &VARIANT::from(UIA_TabItemControlTypeId.0),
-        )
-    }?;
-    let mut tabs = Vec::new();
-    for (window, _) in browser_windows()? {
-        // SAFETY: As above. A window that closes meanwhile makes the calls fail.
-        let found = unsafe {
-            automation
-                .ElementFromHandle(window)
-                .and_then(|root| root.FindAll(TreeScope_Descendants, &is_tab))
-        };
-        let Ok(found) = found else { continue };
-        // SAFETY: As above.
-        unsafe {
-            for index in 0..found.Length()? {
-                let element = found.GetElement(index)?;
-                let class = element.CurrentClassName().unwrap_or_default();
-                let class = String::from_utf16_lossy(&class);
-                if TAB_CLASSES.contains(&&*class) {
-                    tabs.push(Tab { window, element });
-                }
-            }
-        }
-    }
-    Ok(tabs)
-}
-
-/// The YouTube tabs of the user's browsers with the titles of their videos. Blocks, so the UI
-/// thread must not call it.
-pub fn youtube_tabs() -> Result<Vec<(TabId, String)>> {
-    let _apartment = ComApartment::enter()?;
-    // SAFETY: COM is initialized; the interfaces are dropped before `_apartment`.
-    let automation: IUIAutomation =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }?;
-    let found = tabs(&automation)?.into_iter().filter_map(|tab| {
-        let title = youtube::video_title(&tab.name().ok()?)?.to_owned();
-        Some((tab.id().ok()?, title))
-    });
-    Ok(found.collect())
-}
-
 /// Window titles have repeated spaces collapsed as HTML requires, but media titles do not.
 fn collapse_whitespace(title: &str) -> String {
     title.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -217,7 +34,7 @@ fn find_video(automation: &IUIAutomation, title: &str) -> Result<Option<String>>
     if title.is_empty() {
         return Ok(None);
     }
-    Ok(active_tabs(automation)?
+    Ok(tabs::active(automation)?
         .iter()
         .filter(|tab| collapse_whitespace(&tab.title).contains(&title))
         .find_map(|tab| youtube::video_id(&tab.address).map(Into::into)))
@@ -405,13 +222,12 @@ impl Follower {
         media: &MediaControl,
         id: &TabId,
     ) -> Result<(Self, String, f64)> {
-        let tab = tabs(automation)?
+        let tab = tabs::all(automation)?
             .into_iter()
             .find(|tab| tab.id().is_ok_and(|known| known == *id))
             .ok_or_else(|| Error::new(E_FAIL, "找不到這個分頁。請再選一次。"))?;
         if !tab.is_active() {
-            // SAFETY: The element belongs to this thread.
-            unsafe { tab.selection()?.Select() }?;
+            tab.activate()?;
             // The address bar follows in a moment.
             std::thread::sleep(ADDRESS_DELAY);
         }
@@ -420,10 +236,7 @@ impl Follower {
         else {
             return Err(Error::new(E_FAIL, "這個分頁沒有開啟 YouTube 影片。"));
         };
-        let position = match session_of(media, &name)? {
-            Some(session) => session.state()?.position,
-            None => 0.0,
-        };
+        let position = position_in(media, Some(&name))?;
         let follower = Self {
             watch: Watch::new(title.into()),
             tab,
@@ -488,7 +301,7 @@ impl Follower {
 
     /// The tab gets another identifier when the user moves it to another window.
     fn find_moved_tab(&self, automation: &IUIAutomation) -> Result<Option<Tab>> {
-        let mut same = tabs(automation)?.into_iter().filter(|tab| {
+        let mut same = tabs::all(automation)?.into_iter().filter(|tab| {
             tab.name()
                 .is_ok_and(|name| youtube::video_title(&name) == Some(&self.watch.title))
         });

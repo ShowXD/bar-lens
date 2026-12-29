@@ -2,29 +2,27 @@ use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{E_FAIL, ERROR_INVALID_WINDOW_HANDLE, HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Foundation::{E_FAIL, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     DISPLAY_DEVICEW, EnumDisplayDevicesW, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
     MONITORINFOEXW, MonitorFromWindow,
 };
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
-};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
-    TreeScope_Descendants, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
-    UIA_ControlTypePropertyId, UIA_PaneControlTypeId,
+    IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition, TreeScope_Descendants,
+    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
+    UIA_PaneControlTypeId,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EDD_GET_DEVICE_INTERFACE_NAME, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE,
-    GetWindowLongPtrW, GetWindowRect, IsWindowVisible, PostMessageW, WS_EX_TRANSPARENT,
+    EDD_GET_DEVICE_INTERFACE_NAME, FindWindowExW, FindWindowW,
 };
-use windows::core::{BOOL, Error, HSTRING, PCWSTR, Result, w};
+use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 
+use crate::automation::ComApartment;
 use crate::layout::{Rect, TaskbarGeometry};
+use crate::platform::post;
+use crate::window::{self, is_opaque, to_rect, window_rect};
 
 const PRIMARY_CLASS: PCWSTR = w!("Shell_TrayWnd");
 const NOTIFICATION_AREA_CLASS: PCWSTR = w!("TrayNotifyWnd");
@@ -77,46 +75,10 @@ pub fn monitor(controller: HWND, message: u32) -> TaskbarMonitor {
         if let Err(error) = run(controller, message, &remeasure_requests, &change_sender) {
             eprintln!("taskbar monitor stopped: {error}");
             let _ = change_sender.send(Taskbars::default());
-            notify(controller, message);
+            post(HWND(controller as _), message);
         }
     });
     TaskbarMonitor { remeasure, changes }
-}
-
-/// Keeps COM initialized on a worker thread that owns no windows.
-pub struct ComApartment(());
-
-impl ComApartment {
-    pub fn enter() -> Result<Self> {
-        // SAFETY: Balanced by Drop. Every caller is a thread that has not used COM before.
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
-        Ok(Self(()))
-    }
-}
-
-impl Drop for ComApartment {
-    fn drop(&mut self) {
-        // SAFETY: Only constructed after CoInitializeEx succeeded on this thread.
-        unsafe { CoUninitialize() };
-    }
-}
-
-pub fn notify(controller: isize, message: u32) {
-    // SAFETY: Posting to a stale handle fails without side effects.
-    let posted = unsafe {
-        PostMessageW(
-            Some(HWND(controller as *mut _)),
-            message,
-            WPARAM(0),
-            LPARAM(0),
-        )
-    };
-    // The controller is gone while BarLens quits.
-    if let Err(error) = posted
-        && error.code() != ERROR_INVALID_WINDOW_HANDLE.to_hresult()
-    {
-        eprintln!("cannot notify the UI thread: {error}");
-    }
 }
 
 fn run(
@@ -125,9 +87,9 @@ fn run(
     remeasure_requests: &Receiver<WantedMonitors>,
     changes: &Sender<Taskbars>,
 ) -> Result<()> {
-    let _apartment = ComApartment::enter()?;
-    // Dropped before `_apartment`.
-    let ruler = Ruler::new()?;
+    let apartment = ComApartment::enter()?;
+    // Dropped before `apartment`.
+    let ruler = Ruler::new(apartment.automation()?)?;
     let mut observers: HashMap<Option<isize>, Observer> = HashMap::new();
     let mut wanted_monitors = WantedMonitors::default();
     let mut last_reported = None;
@@ -154,7 +116,7 @@ fn run(
             if changes.send(current.clone()).is_err() {
                 return Ok(());
             }
-            notify(controller, message);
+            post(HWND(controller as _), message);
             last_reported = Some(current);
         }
         match remeasure_requests.recv_timeout(POLL_INTERVAL) {
@@ -258,13 +220,6 @@ pub fn screens() -> Vec<Screen> {
         .collect()
 }
 
-pub fn window_rect(window: HWND) -> Result<RECT> {
-    let mut rect = RECT::default();
-    // SAFETY: `rect` is a valid output pointer.
-    unsafe { GetWindowRect(window, &mut rect) }?;
-    Ok(rect)
-}
-
 fn monitor_info(taskbar: HWND) -> Result<MONITORINFOEXW> {
     let mut monitor = MONITORINFOEXW::default();
     monitor.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
@@ -315,61 +270,17 @@ fn is_on_monitor(taskbar: HWND) -> Result<bool> {
 /// Whether the user can see the taskbar: it has not slid off its monitor, and no window in front
 /// of it covers the monitor. Maximized windows leave the taskbar free or stay behind it.
 pub fn is_exposed(taskbar: HWND) -> Result<bool> {
-    struct Search {
-        taskbar: HWND,
-        monitor: Rect,
-        is_covered: bool,
-    }
-    /// Windows arrive from front to back, so the search ends at the taskbar.
-    unsafe extern "system" fn visit(window: HWND, search: LPARAM) -> BOOL {
-        // SAFETY: `search` points to the `Search` below, which outlives EnumWindows.
-        let search = unsafe { &mut *(search.0 as *mut Search) };
-        if window == search.taskbar {
-            return false.into();
-        }
-        search.is_covered = window_rect(window)
-            .is_ok_and(|rect| to_rect(rect).contains(&search.monitor))
-            && is_opaque(window);
-        (!search.is_covered).into()
-    }
-
     if !is_on_monitor(taskbar)? {
         return Ok(false);
     }
-    let mut search = Search {
-        taskbar,
-        monitor: monitor_rect(taskbar)?,
-        is_covered: false,
+    let monitor = monitor_rect(taskbar)?;
+    let covers = |window| {
+        window_rect(window).is_ok_and(|rect| to_rect(rect).contains(&monitor)) && is_opaque(window)
     };
-    // SAFETY: The callback only uses `search` during this call. Stopping early reports an error.
-    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut search as isize)) };
-    Ok(!search.is_covered)
-}
-
-/// Excludes windows nobody sees: hidden ones, cloaked ones of suspended apps or other desktops,
-/// and click-through layers such as performance overlays.
-pub fn is_opaque(window: HWND) -> bool {
-    let mut cloaked = 0u32;
-    // SAFETY: `cloaked` matches the attribute's type and size; the handle may be stale.
-    unsafe {
-        let _ = DwmGetWindowAttribute(
-            window,
-            DWMWA_CLOAKED,
-            (&raw mut cloaked).cast(),
-            size_of::<u32>() as u32,
-        );
-        let style = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
-        IsWindowVisible(window).as_bool() && cloaked == 0 && style & WS_EX_TRANSPARENT.0 == 0
-    }
-}
-
-fn to_rect(rect: RECT) -> Rect {
-    Rect {
-        left: rect.left,
-        top: rect.top,
-        right: rect.right,
-        bottom: rect.bottom,
-    }
+    let mut in_front = window::all()?
+        .into_iter()
+        .take_while(|window| *window != taskbar);
+    Ok(!in_front.any(covers))
 }
 
 /// Reads the buttons of taskbars through UI Automation.
@@ -380,11 +291,9 @@ struct Ruler {
 }
 
 impl Ruler {
-    fn new() -> Result<Self> {
-        // SAFETY: The caller initialized COM on this thread.
+    fn new(automation: IUIAutomation) -> Result<Self> {
+        // SAFETY: `automation` belongs to this thread.
         unsafe {
-            let automation: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
             let cache = automation.CreateCacheRequest()?;
             cache.AddProperty(UIA_BoundingRectanglePropertyId)?;
             cache.AddProperty(UIA_ClassNamePropertyId)?;

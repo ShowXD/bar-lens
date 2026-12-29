@@ -1,27 +1,56 @@
 # BarLens
 
-BarLens 是以 Rust 開發的 Windows 11 工作列小工具平台，讓你不必開啟額外視窗、不必懸停或點擊，就能直接在工作列看到即時資訊。
+BarLens 是以 Rust 開發的 Windows 11 工作列小工具，讓你不必開啟額外視窗，就能直接在工作列看到走勢圖與影片。
 
-> **目前狀態：Phase 1 開發中，只有專案骨架，還沒有任何小工具。** 進度見 [ROADMAP.md](ROADMAP.md)。
+> **目前狀態：開發中，尚未發布，需要從原始碼建置。** 進度見 [ROADMAP.md](ROADMAP.md)。
 
-## 規劃中的小工具
+## 功能
 
-- **Market**：在工作列顯示加權指數、自選的台股個股、ETF 與台指期（日盤、夜盤）的分時走勢圖。
-- **Live Preview**：在工作列顯示你選擇的視窗的即時縮圖。影音仍由原本的應用程式播放，BarLens 不下載也不重新解碼。
+### 走勢圖
+
+- 顯示加權指數與最多 4 檔自選的台股或 ETF 的當日走勢，紅漲綠跌。滑鼠移到走勢圖上會顯示價格，滾動滾輪可切換商品。
+- 真實行情需要自己的 Fugle 金鑰。沒有金鑰時只顯示標示為 `MOCK` 的模擬資料。
+- 目前沒有台指期的真實行情。
+
+### 影片與視窗預覽
+
+- 在工作列播放 YouTube 影片或直播：播放剪貼簿中的網址、接手瀏覽器目前的影片，或跟隨選定的瀏覽器分頁。跟隨時聲音仍由原本的瀏覽器播放。
+- 也可以預覽其他視窗的即時畫面。
+- 點擊影片可放大，並使用暫停、靜音、音量、進度與關閉按鈕。
+
+### 設定
+
+走勢圖與影片可以各自選擇螢幕，以及靠左或靠近通知區。BarLens 也可以在開機時自動啟動。
 
 BarLens 不是看盤軟體，不提供下單功能，也不會要求交易權限。
+
+## 使用方式
+
+1. [建置](#從原始碼建置)後執行 `target\release\barlens.exe`。
+2. 在通知區的 BarLens 圖示上按左鍵或右鍵開啟選單。
+3. 從「設定 → Fugle 金鑰」輸入金鑰，再從「設定 → 自選股票」輸入代號，例如 `2330 0050`。
+4. 第一次播放影片之前，可從「設定 → 影片瀏覽器」登入 YouTube 或安裝擴充功能。
+
+工作列空間不足時，走勢圖會先縮小再隱藏，影片則會直接隱藏。
+
+也可以從命令列播放影片：
+
+```powershell
+barlens --video <網址> [--browser brave|edge] [--mute]
+```
 
 ## 選用的瀏覽器擴充功能
 
 BarLens Desktop 是獨立的 Rust 原生應用程式，不需要瀏覽器擴充功能就能正常執行。
 
-規劃中的 **BarLens Browser Companion** 初期支援 Chrome 與 Edge，用來提供分頁與播放狀態等資訊。它會在 Live Preview 的概念驗證完成後才開始開發。權限與隱私要求見 [ARCHITECTURE.md](ARCHITECTURE.md#安全要求)。
+規劃中的 **BarLens Browser Companion** 初期支援 Chrome 與 Edge，用來提供分頁與播放狀態等資訊。目前尚未開始開發。權限與隱私要求見 [ARCHITECTURE.md](ARCHITECTURE.md#安全要求)。
 
 ## 系統需求
 
 - Windows 11 x86-64。
+- 播放影片需要 Brave 或 Edge。兩者都有時使用 Brave。
 
-目前只在一台 build 26300 的電腦上觀察過工作列結構，**尚未確認支援哪些 Windows 11 版本**。
+目前只在一台 build 26300 的電腦上測試過，**尚未確認支援哪些 Windows 11 版本**。
 
 ## 從原始碼建置
 
@@ -34,11 +63,24 @@ BarLens Desktop 是獨立的 Rust 原生應用程式，不需要瀏覽器擴充�
 cargo build --release
 ```
 
+提交變更前的檢查：
+
+```powershell
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
 ## 行情資料
 
-你需要自行向資料商申請 API Key。各方案的費用、限制與授權條款見 [ARCHITECTURE.md](ARCHITECTURE.md#行情資料來源)，內容可能變動，請以資料商公告為準。
+你需要自行向 [Fugle](https://developer.fugle.tw/) 申請 API 金鑰。金鑰只存放在 Windows 認證管理員，不會寫入設定檔或日誌。各方案的費用、限制與授權條款見 [ARCHITECTURE.md](ARCHITECTURE.md#行情資料來源)，內容可能變動，請以資料商公告為準。
 
 行情資料受交易所與資料商的使用規範約束。請使用自己的金鑰，不要把取得的行情轉傳給他人。
+
+## 隱私
+
+- 為了跟隨影片，BarLens 會讀取瀏覽器的分頁標題與網址，但不會儲存、記錄或傳送它們。
+- 影片使用 BarLens 專用的瀏覽器設定檔，與平常使用的設定檔分開。
 
 ## 重要聲明
 
@@ -52,7 +94,7 @@ cargo build --release
 | --- | --- |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | 模組、Host 抽象、狀態模型、Browser Companion、資料來源與相容性證據 |
 | [DESIGN.md](DESIGN.md) | 走勢圖、主題與狀態呈現 |
-| [ROADMAP.md](ROADMAP.md) | 各階段範圍、Phase 1 計畫、驗收標準與目前進度 |
+| [ROADMAP.md](ROADMAP.md) | 各階段範圍、驗收標準、測試結果與目前進度 |
 | [CLAUDE.md](CLAUDE.md) | 開發與 AI 代理規則 |
 
 ## 授權

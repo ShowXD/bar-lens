@@ -5,23 +5,22 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, E_FAIL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BLACK_BRUSH, DC_BRUSH, FillRect, GetDC, GetPixel, GetStockObject, HBRUSH, ReleaseDC,
-    SetDCBrushColor, TextOutW,
+    DC_BRUSH, FillRect, GetDC, GetPixel, GetStockObject, HBRUSH, ReleaseDC, SetDCBrushColor,
+    TextOutW,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DispatchMessageW, GWL_STYLE, GetClientRect, GetWindowRect, MSG, PM_REMOVE,
-    PeekMessageW, RegisterClassW, SW_MINIMIZE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, WINDOW_EX_STYLE, WM_NULL, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    PeekMessageW, SW_MINIMIZE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_NULL, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
-use crate::host::Window;
 use crate::layout::{Rect, Side};
-use crate::overlay::{Thumbnail, client_area, create_window};
+use crate::overlay::Thumbnail;
 use crate::taskbar;
+use crate::window::{self, Window, client_area};
 
 const PROBE_CLASS: PCWSTR = w!("BarLensProbe");
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
@@ -145,6 +144,18 @@ unsafe extern "system" fn procedure(
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
+fn create_window(
+    extended_style: WINDOW_EX_STYLE,
+    style: WINDOW_STYLE,
+    area: Rect,
+    owner: Option<HWND>,
+) -> Result<Window> {
+    let window = Window::new(PROBE_CLASS, extended_style, style, area, owner)?;
+    // SAFETY: The window belongs to this thread. The return value is the prior visibility.
+    let _ = unsafe { ShowWindow(window.0, SW_SHOWNOACTIVATE) };
+    Ok(window)
+}
+
 fn create_source() -> Result<Source> {
     let area = Rect {
         left: 200,
@@ -154,7 +165,6 @@ fn create_source() -> Result<Source> {
     };
     Ok(Source {
         window: Some(create_window(
-            PROBE_CLASS,
             WS_EX_NOACTIVATE,
             WS_OVERLAPPEDWINDOW,
             area,
@@ -175,13 +185,7 @@ fn report(destination: &str, case: &str, outcome: Result<String>) {
 
 fn probe_taskbar_child(taskbar: HWND, area: Rect) -> Result<String> {
     let mut source = create_source()?;
-    let window = create_window(
-        PROBE_CLASS,
-        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        WS_POPUP,
-        area,
-        None,
-    )?;
+    let window = create_window(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP, area, None)?;
     let mut bounds = RECT::default();
     // SAFETY: The window belongs to this thread; WS_CHILD must be set before SetParent.
     unsafe {
@@ -215,7 +219,7 @@ fn probe_popup(
     let mut source = create_source()?;
     let source_window = source.window.as_ref().map_or(HWND::default(), |w| w.0);
     let extended = extended | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-    let window = create_window(PROBE_CLASS, extended, WS_POPUP, area, owner)?;
+    let window = create_window(extended, WS_POPUP, area, owner)?;
     let whole = client_area(window.0)?;
     let thumbnail = match Thumbnail::register(window.0, source_window) {
         Ok(thumbnail) => thumbnail,
@@ -250,7 +254,6 @@ fn probe_popup(
         bottom: 220 + SOURCE_HEIGHT,
     };
     let cover = create_window(
-        PROBE_CLASS,
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         WS_POPUP,
         cover_area,
@@ -320,19 +323,7 @@ fn taskbar_area() -> Result<(HWND, Rect)> {
 }
 
 pub fn run() -> Result<()> {
-    let class = WNDCLASSW {
-        lpfnWndProc: Some(procedure),
-        // SAFETY: Both calls take constants and return handles that need no cleanup.
-        hInstance: unsafe { GetModuleHandleW(None)? }.into(),
-        hbrBackground: HBRUSH(unsafe { GetStockObject(BLACK_BRUSH) }.0),
-        lpszClassName: PROBE_CLASS,
-        ..Default::default()
-    };
-    // SAFETY: The class name is static and the procedure matches the required signature.
-    if unsafe { RegisterClassW(&class) } == 0 {
-        return Err(Error::from_thread());
-    }
-
+    window::register_class(PROBE_CLASS, procedure)?;
     let (taskbar, area) = taskbar_area()?;
     println!("| Destination | Case | HRESULT | Observed |");
     println!("| --- | --- | --- | --- |");

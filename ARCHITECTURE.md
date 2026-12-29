@@ -113,7 +113,21 @@ Windows Platform（唯一含 unsafe 的層）
 | Companion Bridge（選用） | 與 Browser Companion 的 IPC、驗證與訊息檢查 |
 | Configuration、Logging | 設定與日誌；日誌不得含憑證 |
 
-這是責任劃分，不代表每項都要拆成一個 crate。Phase 1 是單一 crate 加上少數模組。
+這是責任劃分，不代表每項都要拆成一個 crate。目前是單一 crate，檔案對應如下。檔案之間不得循環依賴：
+
+| 工作 | 檔案（`src/`） |
+| --- | --- |
+| 啟動、協調所有元件的 UI thread | `main`、`application` |
+| 顯示元件的視窗 | `host`（嵌入工作列）、`overlay`（工作列前方）、`control_bar`、`preview` |
+| 選單與輸入 | `menu`、`tray`、`input`、`wheel`、`glyph` |
+| 走勢圖 | `chart`（計算內容）、`render`（繪圖）、`quotes`、`sessions`、`holidays` |
+| Fugle 行情 | `fugle`、`key`、`watchlist` |
+| 影片 | `video`（工作執行緒）、`browser`（瀏覽器程序）、`player`、`follow`（同步）、`tabs`（讀取分頁）、`media`、`youtube` |
+| 位置 | `taskbar`（量測）、`layout`（純計算）、`placement`（使用者的選擇） |
+| Windows 共用功能 | `window`、`platform`、`automation`、`http`、`clipboard`、`autostart` |
+| 監看與測試工具 | `watchdog`、`dwm_probe` |
+
+新增行情來源時，再依實際需要抽出共用介面；目前只有 Fugle 一個來源，不預先建立抽象。
 
 ## 執行緒模型
 
@@ -201,6 +215,17 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
 - 發布版是視窗程式，不會出現主控台；輸出仍可重新導向。自動啟動時沒有輸出檔，因此不保留日誌。
 - 以具名 mutex 限制同一個登入工作階段只執行一份。前一份被強制結束時，Windows 會釋放它。
 - 從工作管理員停用啟動項目時，登記仍存在，選單會繼續顯示已勾選 `[推論]`。
+
+### 安全性
+
+2026-12-29 檢查所有會接觸外部資料的程式碼，環境為 E1：
+
+- **重新導向**：WinHTTP 預設會跟隨重新導向，並把 `X-API-KEY` 標頭一起送到新的主機 `[實測]`。`src/http.rs` 因此停用重新導向，一律視為錯誤。
+- **DLL 搜尋**：執行檔所在資料夾若有假的 `winhttp.dll`、`dwmapi.dll`、`d2d1.dll` 或 `DWrite.dll`，會先於系統檔案載入 `[實測]`。`build.rs` 因此加上連結器參數 `/DEPENDENTLOADFLAG:0x800`，只從 System32 載入，之後不再載入假的檔案 `[實測]`。
+- **金鑰**：只存在 Windows 認證管理員，不寫入日誌或錯誤訊息。使用期間會留在記憶體，用完不清除；同一使用者的其他程式本來就能讀取認證，所以接受這項限制。
+- **外部資料**：回應上限為 1 MB，商品代號與影片 ID 先檢查再使用。選單中的標題與名稱會跳脫 `&` 與定位字元。
+- **已知限制**：伺服器若持續緩慢回傳，下載沒有總時限；只影響工作執行緒，不影響 UI thread `[推論]`。
+- **依賴**：OSV 資料庫沒有列出 `Cargo.lock` 中 17 個套件的已知漏洞（查證日期 2026-12-29）。
 
 ### 圖示與選單
 
