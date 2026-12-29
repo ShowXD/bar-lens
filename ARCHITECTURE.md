@@ -122,7 +122,7 @@ Windows Platform（唯一含 unsafe 的層）
 | 選單與輸入 | `menu`、`tray`、`input`、`wheel`、`glyph` |
 | 走勢圖 | `chart`（計算內容）、`render`（繪圖）、`quotes`、`sessions`、`holidays` |
 | Fugle 行情 | `fugle`、`key`、`watchlist` |
-| 影片 | `video`（工作執行緒）、`browser`（瀏覽器程序）、`player`、`follow`（同步）、`tabs`（讀取分頁）、`media`、`youtube` |
+| 影片 | `video`（工作執行緒）、`browser`（瀏覽器程序）、`player`、`follow`（同步）、`tabs`（讀取分頁）、`media`、`youtube`、`twitch`（網址） |
 | 位置 | `taskbar`（量測）、`layout`（純計算）、`placement`（使用者的選擇） |
 | Windows 共用功能 | `window`、`platform`、`automation`、`http`、`clipboard`、`autostart` |
 | 監看與測試工具 | `watchdog`、`dwm_probe` |
@@ -261,7 +261,7 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
   - 不得規避、停用或干擾服務的任何部分 `[文件]`。瀏覽器封鎖廣告可能牴觸這一條 `[推論]`。BarLens 不處理廣告，但預設使用 Brave。
   - 不得以自動化方式存取服務，條文舉例為 robots、botnets、scrapers `[文件]`。以 UI Automation 尋找播放器或按下按鈕（#12）是否算在內，條款沒有說明。
   - 以上是條文整理，不是法律意見。公開發布前必須重新確認。
-- **從選單播放。** 通知區圖示的選單可播放剪貼簿中的網址。只有選擇該項目時才讀取剪貼簿，而且只接受 YouTube 的 HTTPS 網址；內容不寫入記錄。讀取可能要等待擁有剪貼簿的程式，因此在影片的工作執行緒進行。新影片會等舊的瀏覽器關閉後才啟動。
+- **從選單播放。** 通知區圖示的選單可播放剪貼簿中的網址。只有選擇該項目時才讀取剪貼簿，而且只接受 YouTube 與 Twitch 的 HTTPS 網址；內容不寫入記錄。讀取可能要等待擁有剪貼簿的程式，因此在影片的工作執行緒進行。新影片會等舊的瀏覽器關閉後才啟動。
 - **接手與跟隨瀏覽器中的影片。** 只在使用者開啟選單、選擇接手或跟隨期間讀取，網址與標題不寫入記錄。
   - 播放狀態、進度與控制使用系統媒體控制（[GlobalSystemMediaTransportControlsSession](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssession)）。它不提供網址 `[文件]`，因此另以 UI Automation 讀取網址列，再用標題比對是哪個分頁。背景分頁沒有網址列，無法讀取。
   - BarLens 的瀏覽器有自己的識別名稱，內含縮短後的設定檔資料夾名稱，可和使用者的瀏覽器區分 `[實測]`（E1，2026-12-24，Brave）。這是 Chromium 的內部格式，不是公開契約。
@@ -281,6 +281,14 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
   - 工作列前面是否有視窗蓋住整個主螢幕。全螢幕視窗出現時，Windows 會取消工作列的置頂並移到該視窗後面 `[實測]`（E1，2026-12-24，測試視窗）。最大化視窗不會蓋住整個螢幕。
   - 忽略隱藏、cloaked 與滑鼠穿透的視窗，因此效能顯示之類的透明疊加層不會造成誤判。
 - 先用可持續更新的本機測試視窗確認 API 行為，再測試 YouTube，避免把瀏覽器的節流或內容保護誤認為 DWM 的限制。
+- **Twitch 直播與錄影**（#48），以下 `[實測]` 皆為 E1，build 26300.10251，2026-12-29，Brave，未登入，各一個頻道與錄影：
+  - 使用 Twitch 的彈出播放器網頁 `player.twitch.tv`，整個頁面都是影片。一般頻道頁在 800×640 的視窗中，聊天室會蓋住影片右側 `[實測]`。網址參數與元素名稱不是公開契約。
+  - 直播與錄影都會自動播放，沒有使用 DRM，並出現在系統媒體控制中，因此沿用相同的暫停與跳轉 `[實測]`。
+  - 靜音使用快速鍵 M。音量滑桿只在控制列顯示時存在，因此短暫把焦點移到靜音按鈕，再用 UI Automation 設定。滑桿回報 0 至 100，寫入時使用 0 至 1 `[實測]`。
+  - 平時讀不到音量，因此每次都從 50% 開始，之後以滑桿的回報值為準。
+  - 頻道沒有開台時，頁面沒有播放器。15 秒內沒有開始播放就結束，並顯示原因 `[實測]`。
+  - 限訂閱者的內容、登入後的行為與廣告 `[未驗證]`。BarLens 不處理廣告。
+  - [服務條款](https://legal.twitch.com/en/legal/terms-of-service/)（2026-08-12 版，2026-12-29 查證）只授權個人或公司內部使用，禁止用於預期用途以外的目的，也禁止 data mining、robots 等資料蒐集方式 `[文件]`。這種顯示方式與 UI Automation 是否允許，條款沒有說明。只供個人使用，公開發布前必須重新確認。
 - Windows Graphics Capture 是備案。移除擷取邊框需要使用者同意，並在 package manifest 宣告 `graphicsCaptureWithoutBorder`。`[文件]` [IsBorderRequired](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired) 未封裝的 Portable EXE 因此可能無法移除邊框 `[推論]`。
 - **控制影片**（#12），以下皆為 `[實測]`（E1，build 26300.10251，2026-12-24）：
   - 播放、暫停與跳轉使用系統媒體控制。跟隨時控制使用者的瀏覽器，影片會跟著變。

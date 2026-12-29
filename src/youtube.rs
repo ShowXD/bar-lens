@@ -15,7 +15,7 @@ pub fn link(text: &str) -> Option<&str> {
 }
 
 /// Splits an address from an address bar, which may leave out the scheme.
-fn split(address: &str) -> (&str, &str) {
+pub fn split(address: &str) -> (&str, &str) {
     let address = address.strip_prefix("https://").unwrap_or(address);
     address.split_at(address.find(['/', '?', '#']).unwrap_or(address.len()))
 }
