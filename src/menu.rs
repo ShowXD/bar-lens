@@ -1,0 +1,594 @@
+//! The menu of the notification area icon.
+
+use std::cell::Cell;
+use std::ptr::null_mut;
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{HBITMAP, InvalidateRect};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CallNextHookEx, CheckMenuItem, CreatePopupMenu, DestroyMenu, FindWindowExW,
+    GetCursorPos, GetForegroundWindow, GetMenuItemCount, GetMenuItemID, GetMenuState,
+    GetWindowThreadProcessId, HHOOK, HMENU, MENUINFO, MENUITEMINFOW, MF_BYPOSITION, MF_CHECKED,
+    MF_GRAYED, MF_HILITE, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MIIM_BITMAP, MIM_STYLE,
+    MNS_CHECKORBMP, MSG, MSGF_MENU, MenuItemFromPoint, SM_CXSMICON, SetForegroundWindow,
+    SetMenuInfo, SetMenuItemInfoW, SetWindowsHookExW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, UnhookWindowsHookEx, WH_MSGFILTER, WM_APP, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
+};
+use windows::core::{HSTRING, PCWSTR, Result, w};
+
+use crate::autostart;
+use crate::glyph::Glyph;
+use crate::platform;
+use crate::video::VideoControls;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuCommand {
+    TakeOver = 1,
+    PlayClipboard,
+    TogglePlaying,
+    ToggleMute,
+    VolumeUp,
+    VolumeDown,
+    CloseVideo,
+    SetUpBrowser,
+    SetWatchlist,
+    SetKey,
+    ToggleAutostart,
+    Quit,
+}
+
+/// The numbers are positions in the lists given to `show`.
+pub enum MenuChoice {
+    Command(MenuCommand),
+    VideoPlace(usize),
+    ChartPlace(usize),
+    Tab(usize),
+    Window(usize),
+    Instrument(usize),
+}
+
+/// What happens while the menu stays open.
+pub enum MenuEvent {
+    Adjustment(MenuChoice),
+    /// A message of BarLens to the window of the menu, which would get lost otherwise.
+    Message(u32),
+}
+
+/// The first identifier of the places. Smaller ones belong to `MenuCommand`.
+const FIRST_VIDEO_PLACE: usize = 100;
+const FIRST_CHART_PLACE: usize = 200;
+const FIRST_INSTRUMENT: usize = 300;
+const FIRST_TAB: usize = 600;
+const FIRST_WINDOW: usize = 1000;
+const RETURN_KEY: usize = 0x0d;
+
+/// A text and whether it is the current choice.
+pub type MenuItem = (String, bool);
+
+struct Menu(HMENU);
+
+impl Drop for Menu {
+    fn drop(&mut self) {
+        // SAFETY: The menu is owned and destroyed once.
+        if let Err(error) = unsafe { DestroyMenu(self.0) } {
+            eprintln!("cannot destroy the menu: {error}");
+        }
+    }
+}
+
+/// Keeps the menu from giving `&` and tabs a meaning. Titles and names come from others.
+fn literal(text: &str) -> String {
+    text.replace('&', "&&").replace('\t', " ")
+}
+
+/// Builds the menus and keeps the symbols, which have to outlive them.
+struct MenuBuilder {
+    glyphs: Vec<Glyph>,
+    glyph_size: i32,
+    is_light: bool,
+    commands: Vec<MenuCommand>,
+}
+
+impl MenuBuilder {
+    fn menu() -> Result<Menu> {
+        let style = MENUINFO {
+            cbSize: size_of::<MENUINFO>() as u32,
+            fMask: MIM_STYLE,
+            // Check marks and symbols share one column.
+            dwStyle: MNS_CHECKORBMP,
+            ..Default::default()
+        };
+        // SAFETY: The menu is owned, and `style` outlives the call.
+        unsafe {
+            let menu = Menu(CreatePopupMenu()?);
+            SetMenuInfo(menu.0, &style)?;
+            Ok(menu)
+        }
+    }
+
+    fn separator(menu: &Menu) -> Result<()> {
+        // SAFETY: The menu exists.
+        unsafe { AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null()) }
+    }
+
+    /// Adds `items` with identifiers from `first` and a line after every `group_size`.
+    fn choices(menu: &Menu, items: &[MenuItem], first: usize, group_size: usize) -> Result<()> {
+        for (index, (text, is_chosen)) in items.iter().enumerate() {
+            if index > 0 && index % group_size == 0 {
+                Self::separator(menu)?;
+            }
+            let flags = if *is_chosen { MF_CHECKED } else { MF_STRING };
+            // SAFETY: The text outlives the call, which copies it.
+            unsafe { AppendMenuW(menu.0, flags, first + index, &HSTRING::from(literal(text)))? };
+        }
+        Ok(())
+    }
+
+    fn command(
+        &mut self,
+        menu: &Menu,
+        command: MenuCommand,
+        symbol: char,
+        text: PCWSTR,
+    ) -> Result<()> {
+        // SAFETY: The text is static.
+        unsafe { AppendMenuW(menu.0, MF_STRING, command as usize, text)? };
+        self.commands.push(command);
+        self.add_symbol(menu, symbol);
+        Ok(())
+    }
+
+    /// A command that is on or off. The check mark takes the place of the symbol.
+    fn switch(
+        &mut self,
+        menu: &Menu,
+        command: MenuCommand,
+        is_on: bool,
+        symbol: char,
+        text: PCWSTR,
+    ) -> Result<()> {
+        if !is_on {
+            return self.command(menu, command, symbol, text);
+        }
+        // SAFETY: The text is static.
+        unsafe { AppendMenuW(menu.0, MF_CHECKED, command as usize, text)? };
+        self.commands.push(command);
+        Ok(())
+    }
+
+    /// Hands `submenu` over to `menu`, which destroys it.
+    fn submenu(&mut self, menu: &Menu, submenu: Menu, symbol: char, text: PCWSTR) -> Result<HMENU> {
+        // SAFETY: Both menus exist and the text is static.
+        unsafe {
+            let state = if GetMenuItemCount(Some(submenu.0)) == 0 {
+                MF_GRAYED
+            } else {
+                MF_STRING
+            };
+            AppendMenuW(menu.0, MF_POPUP | state, submenu.0.0 as usize, text)?;
+        }
+        let handle = submenu.0;
+        std::mem::forget(submenu);
+        self.add_symbol(menu, symbol);
+        Ok(handle)
+    }
+
+    /// Puts `symbol` beside the last item.
+    fn add_symbol(&mut self, menu: &Menu, symbol: char) {
+        let Some(symbol) = self.symbol(symbol) else {
+            return;
+        };
+        // SAFETY: The menu exists.
+        let last = unsafe { GetMenuItemCount(Some(menu.0)) } - 1;
+        if let Err(error) = set_symbol(menu.0, last as u32, symbol) {
+            eprintln!("cannot add a symbol to the menu: {error}");
+        }
+    }
+
+    /// The menu also works without it.
+    fn symbol(&mut self, symbol: char) -> Option<HBITMAP> {
+        let glyph = Glyph::new(symbol, self.glyph_size, self.is_light)
+            .inspect_err(|error| eprintln!("cannot draw a symbol of the menu: {error}"))
+            .ok()?;
+        let bitmap = glyph.0;
+        self.glyphs.push(glyph);
+        Some(bitmap)
+    }
+}
+
+/// What the item with this identifier adjusts, for items that leave the menu open.
+fn adjustment(identifier: usize) -> Option<MenuChoice> {
+    const VOLUME_UP: usize = MenuCommand::VolumeUp as usize;
+    const VOLUME_DOWN: usize = MenuCommand::VolumeDown as usize;
+    const AUTOSTART: usize = MenuCommand::ToggleAutostart as usize;
+    match identifier {
+        VOLUME_UP => Some(MenuChoice::Command(MenuCommand::VolumeUp)),
+        VOLUME_DOWN => Some(MenuChoice::Command(MenuCommand::VolumeDown)),
+        AUTOSTART => Some(MenuChoice::Command(MenuCommand::ToggleAutostart)),
+        FIRST_VIDEO_PLACE..FIRST_CHART_PLACE => {
+            Some(MenuChoice::VideoPlace(identifier - FIRST_VIDEO_PLACE))
+        }
+        FIRST_CHART_PLACE..FIRST_INSTRUMENT => {
+            Some(MenuChoice::ChartPlace(identifier - FIRST_CHART_PLACE))
+        }
+        FIRST_INSTRUMENT..FIRST_TAB => Some(MenuChoice::Instrument(identifier - FIRST_INSTRUMENT)),
+        _ => None,
+    }
+}
+
+/// The menu on the screen. Windows closes a menu with every choice, so choices that should leave
+/// it open are taken out of the menu's own message loop.
+struct OpenMenu<'a> {
+    window: HWND,
+    /// The menus with choices that leave them open. Submenus come before the menu they belong to,
+    /// where their item is highlighted as well.
+    adjustable: [HMENU; 5],
+    /// What the item shows without a check mark.
+    autostart_symbol: Option<HBITMAP>,
+    on_event: &'a mut dyn FnMut(MenuEvent),
+    /// Whether the menu does not know that a mouse button is down.
+    has_hidden_press: bool,
+}
+
+impl OpenMenu<'_> {
+    /// Returns whether the menu must not see `message`.
+    fn handle(&mut self, message: &MSG) -> bool {
+        if message.hwnd == self.window && (WM_APP..0xc000).contains(&message.message) {
+            (self.on_event)(MenuEvent::Message(message.message));
+            return false;
+        }
+        // A menu that sees only one half of a click does not close any more.
+        if matches!(message.message, WM_LBUTTONUP | WM_RBUTTONUP) {
+            return std::mem::take(&mut self.has_hidden_press);
+        }
+        let is_press = matches!(
+            message.message,
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK
+        );
+        // SAFETY: The menus exist while they are on the screen.
+        let chosen = self.adjustable.into_iter().find_map(|menu| unsafe {
+            let index = match message.message {
+                _ if is_press => u32::try_from(MenuItemFromPoint(None, menu, message.pt)).ok(),
+                WM_KEYDOWN if message.wParam.0 == RETURN_KEY => (0..GetMenuItemCount(Some(menu))
+                    as u32)
+                    .find(|index| GetMenuState(menu, *index, MF_BYPOSITION) & MF_HILITE.0 != 0),
+                _ => None,
+            }?;
+            Some((menu, index))
+        });
+        let Some((menu, index)) = chosen else {
+            return false;
+        };
+        // SAFETY: As above.
+        let (identifier, state) = unsafe {
+            (
+                GetMenuItemID(menu, index as i32),
+                GetMenuState(menu, index, MF_BYPOSITION),
+            )
+        };
+        if state & MF_GRAYED.0 != 0 {
+            return false;
+        }
+        let Some(choice) = adjustment(identifier as usize) else {
+            return false;
+        };
+        match choice {
+            MenuChoice::Command(MenuCommand::ToggleAutostart) => {
+                let is_on = state & MF_CHECKED.0 == 0;
+                check(menu, index, is_on);
+                let symbol = self.autostart_symbol.filter(|_| !is_on);
+                if let Err(error) = set_symbol(menu, index, symbol.unwrap_or_default()) {
+                    eprintln!("cannot change the symbol of a menu item: {error}");
+                }
+            }
+            MenuChoice::Command(_) => {}
+            // One of several.
+            _ => {
+                // SAFETY: As above.
+                let count = unsafe { GetMenuItemCount(Some(menu)) } as u32;
+                for other in 0..count {
+                    check(menu, other, other == index);
+                }
+            }
+        }
+        repaint_menus();
+        (self.on_event)(MenuEvent::Adjustment(choice));
+        self.has_hidden_press = is_press;
+        true
+    }
+}
+
+fn check(menu: HMENU, index: u32, is_checked: bool) {
+    let state = if is_checked { MF_CHECKED } else { MF_UNCHECKED };
+    // SAFETY: A stale menu only makes the call fail.
+    unsafe { CheckMenuItem(menu, index, (MF_BYPOSITION | state).0) };
+}
+
+fn repaint_menus() {
+    let mut window = None;
+    // SAFETY: Only repaints. A stale window ends the search.
+    unsafe {
+        while let Ok(next) = FindWindowExW(None, window, w!("#32768"), None) {
+            let _ = InvalidateRect(Some(next), None, true);
+            window = Some(next);
+        }
+    }
+}
+
+/// Null removes the symbol.
+fn set_symbol(menu: HMENU, index: u32, symbol: HBITMAP) -> Result<()> {
+    let info = MENUITEMINFOW {
+        cbSize: size_of::<MENUITEMINFOW>() as u32,
+        fMask: MIIM_BITMAP,
+        hbmpItem: symbol,
+        ..Default::default()
+    };
+    // SAFETY: A stale menu only makes the call fail. `MenuBuilder` keeps the bitmap longer than
+    // the menu.
+    unsafe { SetMenuItemInfoW(menu, index, true, &info) }
+}
+
+thread_local! {
+    /// Null unless `MenuFilter` exists.
+    static OPEN_MENU: Cell<*mut OpenMenu<'static>> = const { Cell::new(null_mut()) };
+    /// The browser that plays the video while the menu is open.
+    static BROWSER: Cell<Option<HWND>> = const { Cell::new(None) };
+}
+
+/// Whether the open menu lost the keyboard focus only to the browser, which needs it for a moment
+/// to change the volume. Windows would close the menu.
+pub fn should_stay_open() -> bool {
+    // SAFETY: Validates the handles and returns 0 for a stale one. The browser can bring another of
+    // its windows to the front than the one with the video.
+    BROWSER.get().is_some_and(|browser| unsafe {
+        let thread = GetWindowThreadProcessId(browser, None);
+        thread != 0 && GetWindowThreadProcessId(GetForegroundWindow(), None) == thread
+    })
+}
+
+/// Lets `OpenMenu` see the messages of this thread's menu.
+struct MenuFilter(HHOOK);
+
+impl MenuFilter {
+    /// # Safety
+    ///
+    /// `menu` has to outlive the filter and must not be used otherwise meanwhile.
+    unsafe fn new(menu: *mut OpenMenu) -> Result<Self> {
+        // SAFETY: The hook is limited to this thread and removed on drop.
+        let hook = unsafe {
+            SetWindowsHookExW(
+                WH_MSGFILTER,
+                Some(filter_message),
+                None,
+                GetCurrentThreadId(),
+            )?
+        };
+        OPEN_MENU.set(menu.cast());
+        Ok(Self(hook))
+    }
+}
+
+impl Drop for MenuFilter {
+    fn drop(&mut self) {
+        OPEN_MENU.set(null_mut());
+        // SAFETY: The hook is removed once.
+        if let Err(error) = unsafe { UnhookWindowsHookEx(self.0) } {
+            eprintln!("cannot stop watching the menu: {error}");
+        }
+    }
+}
+
+unsafe extern "system" fn filter_message(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == MSGF_MENU as i32 {
+        // Taken out for the call, so that a nested one cannot use it too.
+        let menu = OPEN_MENU.replace(null_mut());
+        // SAFETY: `MenuFilter` guarantees that a menu that is not null is valid. Windows passes a
+        // valid message with this code.
+        if let Some(open) = unsafe { menu.as_mut() } {
+            let is_handled = open.handle(unsafe { &*(lparam.0 as *const MSG) });
+            OPEN_MENU.set(menu);
+            if is_handled {
+                return LRESULT(1);
+            }
+        }
+    }
+    // SAFETY: Forwards the unmodified arguments received from the system.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// The choices of the submenus.
+pub struct Submenus {
+    pub video_places: Vec<MenuItem>,
+    /// The last one hides the chart.
+    pub chart_places: Vec<MenuItem>,
+    /// The YouTube tabs of the browsers.
+    pub tabs: Vec<MenuItem>,
+    pub windows: Vec<MenuItem>,
+    pub instruments: Vec<MenuItem>,
+}
+
+/// Shows the menu at the pointer and waits for the choice. Windows keeps dispatching messages to
+/// window procedures meanwhile, but messages meant for the caller's message loop get lost.
+/// `on_event` gets the choices that leave the menu open.
+pub fn show(
+    window: HWND,
+    has_video: bool,
+    controls: Option<VideoControls>,
+    browser: Option<HWND>,
+    submenus: &Submenus,
+    is_previewing: bool,
+    on_event: &mut dyn FnMut(MenuEvent),
+) -> Result<Option<MenuChoice>> {
+    let is_light = platform::is_light_taskbar();
+    platform::set_menu_theme(is_light);
+    // SAFETY: The window belongs to this thread.
+    let glyph_size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(window)) };
+    // Declared before the menus, so that it outlives them.
+    let mut builder = MenuBuilder {
+        glyphs: Vec::new(),
+        glyph_size,
+        is_light,
+        commands: Vec::new(),
+    };
+    let menu = MenuBuilder::menu()?;
+
+    let instruments = MenuBuilder::menu()?;
+    MenuBuilder::choices(
+        &instruments,
+        &submenus.instruments,
+        FIRST_INSTRUMENT,
+        usize::MAX,
+    )?;
+    let instruments = builder.submenu(&menu, instruments, '\u{E9D2}', w!("走勢圖(&Q)"))?;
+
+    let video = MenuBuilder::menu()?;
+    builder.command(
+        &video,
+        MenuCommand::TakeOver,
+        '\u{E768}',
+        w!("播放瀏覽器目前的影片(&B)"),
+    )?;
+    let tabs = MenuBuilder::menu()?;
+    MenuBuilder::choices(&tabs, &submenus.tabs, FIRST_TAB, usize::MAX)?;
+    builder.submenu(&video, tabs, '\u{E895}', w!("跟隨瀏覽器分頁(&F)"))?;
+    builder.command(
+        &video,
+        MenuCommand::PlayClipboard,
+        '\u{E77F}',
+        w!("播放剪貼簿中的網址(&P)"),
+    )?;
+    let windows = MenuBuilder::menu()?;
+    MenuBuilder::choices(&windows, &submenus.windows, FIRST_WINDOW, usize::MAX)?;
+    builder.submenu(&video, windows, '\u{E7C4}', w!("預覽視窗(&W)"))?;
+    if has_video || is_previewing {
+        MenuBuilder::separator(&video)?;
+    }
+    if let Some(controls) = controls {
+        let (symbol, text) = if controls.is_playing {
+            ('\u{E769}', w!("暫停(&U)"))
+        } else {
+            ('\u{E768}', w!("繼續播放(&U)"))
+        };
+        builder.command(&video, MenuCommand::TogglePlaying, symbol, text)?;
+        if let Some(volume) = controls.volume {
+            let (symbol, text) = if volume == 0 {
+                ('\u{E767}', w!("取消靜音(&M)"))
+            } else {
+                ('\u{E74F}', w!("靜音(&M)"))
+            };
+            builder.command(&video, MenuCommand::ToggleMute, symbol, text)?;
+            builder.command(
+                &video,
+                MenuCommand::VolumeUp,
+                '\u{E995}',
+                w!("音量加大(&I)"),
+            )?;
+            builder.command(
+                &video,
+                MenuCommand::VolumeDown,
+                '\u{E993}',
+                w!("音量減小(&D)"),
+            )?;
+        }
+    }
+    if has_video || is_previewing {
+        let text = if is_previewing {
+            w!("結束預覽(&C)")
+        } else {
+            w!("關閉影片(&C)")
+        };
+        builder.command(&video, MenuCommand::CloseVideo, '\u{E711}', text)?;
+    }
+    let video = builder.submenu(&menu, video, '\u{E714}', w!("影片(&V)"))?;
+    MenuBuilder::separator(&menu)?;
+
+    let settings = MenuBuilder::menu()?;
+    builder.command(
+        &settings,
+        MenuCommand::SetWatchlist,
+        '\u{E728}',
+        w!("自選股票(&E)…"),
+    )?;
+    builder.command(
+        &settings,
+        MenuCommand::SetKey,
+        '\u{E8D7}',
+        w!("Fugle 金鑰(&K)…"),
+    )?;
+    builder.command(
+        &settings,
+        MenuCommand::SetUpBrowser,
+        '\u{E774}',
+        w!("影片瀏覽器(&B)…"),
+    )?;
+    let places = MenuBuilder::menu()?;
+    MenuBuilder::choices(&places, &submenus.chart_places, FIRST_CHART_PLACE, 2)?;
+    let chart_places = builder.submenu(&settings, places, '\u{E9D2}', w!("走勢圖位置(&C)"))?;
+    let places = MenuBuilder::menu()?;
+    MenuBuilder::choices(&places, &submenus.video_places, FIRST_VIDEO_PLACE, 2)?;
+    let video_places = builder.submenu(&settings, places, '\u{E90E}', w!("影片位置(&L)"))?;
+    builder.switch(
+        &settings,
+        MenuCommand::ToggleAutostart,
+        autostart::is_enabled(),
+        '\u{E7E8}',
+        w!("開機時自動啟動(&A)"),
+    )?;
+    let autostart_symbol = builder.symbol('\u{E7E8}');
+    let settings = builder.submenu(&menu, settings, '\u{E713}', w!("設定(&S)"))?;
+    builder.command(&menu, MenuCommand::Quit, '\u{E711}', w!("結束 BarLens(&X)"))?;
+
+    // SAFETY: `menu` and `open` outlive the calls, and `window` belongs to this thread.
+    let choice = unsafe {
+        let mut pointer = POINT::default();
+        GetCursorPos(&mut pointer)?;
+        // Otherwise a click elsewhere would not close the menu.
+        let _ = SetForegroundWindow(window);
+        let mut open = OpenMenu {
+            window,
+            adjustable: [chart_places, video_places, settings, instruments, video],
+            autostart_symbol,
+            on_event,
+            has_hidden_press: false,
+        };
+        let _filter = MenuFilter::new(&mut open)?;
+        BROWSER.set(browser);
+        let choice = TrackPopupMenu(
+            menu.0,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            pointer.x,
+            pointer.y,
+            None,
+            window,
+            None,
+        );
+        BROWSER.set(None);
+        choice
+    };
+    if let Some(index) = (choice.0 as usize).checked_sub(FIRST_WINDOW) {
+        return Ok(Some(MenuChoice::Window(index)));
+    }
+    // Chosen with the letter of the item, or by dragging the mouse to it.
+    if let Some(choice) = adjustment(choice.0 as usize) {
+        return Ok(Some(choice));
+    }
+    if let Some(index) = (choice.0 as usize).checked_sub(FIRST_TAB) {
+        return Ok(Some(MenuChoice::Tab(index)));
+    }
+    let mut commands = builder.commands.into_iter();
+    let chosen = commands.find(|command| *command as i32 == choice.0);
+    Ok(chosen.map(MenuChoice::Command))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_texts_literal() {
+        assert_eq!(literal("R&D\tplan"), "R&&D plan");
+    }
+}

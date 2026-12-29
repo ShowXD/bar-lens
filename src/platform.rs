@@ -1,7 +1,8 @@
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_SUCCESS, HANDLE, HWND, WAIT_ABANDONED, WAIT_OBJECT_0,
+    CloseHandle, ERROR_INVALID_WINDOW_HANDLE, ERROR_SUCCESS, HANDLE, HWND, LPARAM, WAIT_ABANDONED,
+    WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::LibraryLoader::{
@@ -23,9 +24,9 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, HICON,
     IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND,
-    MessageBoxW, SYSTEM_METRICS_INDEX,
+    MessageBoxW, PostMessageW, SYSTEM_METRICS_INDEX, SetTimer,
 };
-use windows::core::{HSTRING, Owned, PCSTR, PCWSTR, Result, w};
+use windows::core::{Error, HSTRING, Owned, PCSTR, PCWSTR, Result, w};
 
 /// `Local` limits it to the session of the user.
 const INSTANCE_NAME: PCWSTR = w!(r"Local\BarLensInstance");
@@ -93,6 +94,27 @@ pub fn is_light_taskbar() -> bool {
         )
     };
     status == ERROR_SUCCESS && value != 0
+}
+
+/// Posts a message without parameters to a window of BarLens. Never waits.
+pub fn post(window: HWND, message: u32) {
+    // SAFETY: Posting to a stale handle fails without side effects.
+    let posted = unsafe { PostMessageW(Some(window), message, WPARAM(0), LPARAM(0)) };
+    // Windows are gone while BarLens quits.
+    if let Err(error) = posted
+        && error.code() != ERROR_INVALID_WINDOW_HANDLE.to_hresult()
+    {
+        eprintln!("cannot post a message: {error}");
+    }
+}
+
+/// Lets `window`, which belongs to this thread, get `WM_TIMER` until the timer is stopped.
+pub fn start_timer(window: HWND, timer: usize, milliseconds: u32) -> Result<()> {
+    // SAFETY: There is no callback, and Windows validates the handle.
+    if unsafe { SetTimer(Some(window), timer, milliseconds, None) } == 0 {
+        return Err(Error::from_thread());
+    }
+    Ok(())
 }
 
 /// A text that BarLens stored for the current user, or `None` when there is none.

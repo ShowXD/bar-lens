@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BSTR, Result};
 
 use crate::layout::Rect;
-use crate::overlay::client_area;
+use crate::window::client_area;
 
 /// How long the page needs to handle the keys.
 const FOCUS_DURATION: Duration = Duration::from_millis(80);

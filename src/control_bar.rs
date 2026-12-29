@@ -11,8 +11,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::core::{PCWSTR, Result, w};
 
 use crate::layout::{Rect, to_pixels};
-use crate::overlay::client_area;
 use crate::video::VideoControls;
+use crate::window::client_area;
 
 pub const HEIGHT_DIP: i32 = 40;
 const BUTTON_WIDTH_DIP: i32 = 44;

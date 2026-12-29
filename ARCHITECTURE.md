@@ -113,7 +113,21 @@ Windows Platform（唯一含 unsafe 的層）
 | Companion Bridge（選用） | 與 Browser Companion 的 IPC、驗證與訊息檢查 |
 | Configuration、Logging | 設定與日誌；日誌不得含憑證 |
 
-這是責任劃分，不代表每項都要拆成一個 crate。Phase 1 是單一 crate 加上少數模組。
+這是責任劃分，不代表每項都要拆成一個 crate。目前是單一 crate，檔案對應如下。檔案之間不得循環依賴：
+
+| 工作 | 檔案（`src/`） |
+| --- | --- |
+| 啟動、協調所有元件的 UI thread | `main`、`application` |
+| 顯示元件的視窗 | `host`（嵌入工作列）、`overlay`（工作列前方）、`control_bar`、`preview` |
+| 選單與輸入 | `menu`、`tray`、`input`、`wheel`、`glyph` |
+| 走勢圖 | `chart`（計算內容）、`render`（繪圖）、`quotes`、`sessions`、`holidays` |
+| Fugle 行情 | `fugle`、`key`、`watchlist` |
+| 影片 | `video`（工作執行緒）、`browser`（瀏覽器程序）、`player`、`follow`（同步）、`tabs`（讀取分頁）、`media`、`youtube` |
+| 位置 | `taskbar`（量測）、`layout`（純計算）、`placement`（使用者的選擇） |
+| Windows 共用功能 | `window`、`platform`、`automation`、`http`、`clipboard`、`autostart` |
+| 監看與測試工具 | `watchdog`、`dwm_probe` |
+
+新增行情來源時，再依實際需要抽出共用介面；目前只有 Fugle 一個來源，不預先建立抽象。
 
 ## 執行緒模型
 

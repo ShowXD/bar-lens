@@ -1,50 +1,30 @@
-//! Plays a page in a dedicated browser window outside the screen and reports where its player is.
+//! Plays a page in the browser of BarLens and reports where its player is.
 //! Starting and stopping the browser takes seconds, so all of it runs on a worker thread.
 
-use std::os::windows::io::AsRawHandle;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{
-    CloseHandle, E_ABORT, E_FAIL, E_INVALIDARG, HANDLE, HWND, LPARAM, WPARAM,
-};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
-};
-use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, LSFW_LOCK, LSFW_UNLOCK,
-    LockSetForegroundWindow, PostMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WS_EX_APPWINDOW,
-    WS_EX_TOOLWINDOW,
-};
-use windows::core::{BOOL, Error, PCWSTR, Result};
+use windows::Win32::Foundation::{E_ABORT, E_FAIL, E_INVALIDARG, HWND};
+use windows::Win32::UI::Accessibility::IUIAutomation;
+use windows::core::{Error, Result};
 
-use crate::follow::{Change, Follower, TabId, Takeover, find_original};
+use crate::automation::ComApartment;
+use crate::browser::{self, Browser, FocusLock};
+use crate::clipboard;
+use crate::follow::{Change, Follower, Takeover, find_original};
 use crate::layout::Rect;
 use crate::media::{MediaControl, MediaSession};
+use crate::platform::post;
 use crate::player::Player;
-use crate::taskbar::{ComApartment, notify};
-use crate::tray;
+use crate::tabs::TabId;
+use crate::window;
 use crate::youtube;
 
 const STEP_INTERVAL: Duration = Duration::from_millis(500);
 const COMMAND_DELAY: Duration = Duration::from_millis(200);
 const PLAYER_SEARCH_INTERVAL: Duration = Duration::from_secs(2);
 const PLAYER_SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
-const BROWSER_START_TIMEOUT: Duration = Duration::from_secs(15);
-const BROWSER_EXIT_TIMEOUT: Duration = Duration::from_secs(3);
-/// Far outside any monitor arrangement. The window must stay unminimized to keep rendering.
-const OFFSCREEN_LEFT: i32 = 20_000;
-const BROWSER_WIDTH: i32 = 800;
-const BROWSER_HEIGHT: i32 = 640;
 
 pub enum VideoChoice {
     Link(String),
@@ -64,8 +44,7 @@ pub struct VideoRequest {
     pub is_muted: bool,
 }
 
-/// `window` is a raw handle because `HWND` cannot cross threads. `area` is the part of its client
-/// area that shows the player.
+/// `area` is the part of the client area of `window` that shows the player.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VideoSource {
     pub window: isize,
@@ -129,7 +108,7 @@ impl Video {
             let report = |event| {
                 // The UI thread stops listening before it stops the worker.
                 let _ = event_sender.send(event);
-                notify(controller, message);
+                post(HWND(controller as _), message);
             };
             match play(&request, &commands, report) {
                 Err(error) if error.code() != E_ABORT => {
@@ -139,7 +118,7 @@ impl Video {
                 _ => println!("video closed"),
             }
             drop(event_sender);
-            notify(controller, message);
+            post(HWND(controller as _), message);
         });
         Self {
             commands: Some(command_sender),
@@ -200,22 +179,21 @@ fn play(
     report: impl Fn(VideoEvent),
 ) -> Result<()> {
     let executable = match &request.browser {
-        Some(name) => find_browser(name)?,
-        None => find_browser("brave").or_else(|_| find_browser("edge"))?,
+        Some(name) => browser::find(name)?,
+        None => browser::find("brave").or_else(|_| browser::find("edge"))?,
     };
-    let profile = profile_of(&executable)?;
+    let profile = browser::profile_of(&executable)?;
+    let wait = |duration| pause(commands, duration);
     if matches!(request.choice, VideoChoice::SetUp) {
         // An open window with this profile gets the request, so a used profile is fine here.
-        let _ = wait_until_unused(&profile, commands)?;
-        browser_command(&executable, &profile)
+        let _ = browser::wait_until_unused(&profile, &wait)?;
+        browser::command(&executable, &profile)
             .args(["--new-window", "https://www.youtube.com/"])
             .spawn()?;
         return Ok(());
     }
-    let _apartment = ComApartment::enter()?;
-    // SAFETY: COM is initialized; the interfaces are dropped before `_apartment`.
-    let automation: IUIAutomation =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }?;
+    let apartment = ComApartment::enter()?;
+    let automation = apartment.automation()?;
     let media = MediaControl::new()?;
     let (mut link, mut relation) = match &request.choice {
         VideoChoice::Follow(tab) => {
@@ -234,7 +212,7 @@ fn play(
         }
         VideoChoice::Link(text) => (youtube_link(Some(text))?, Relation::Independent),
         VideoChoice::Clipboard | VideoChoice::SetUp => {
-            let text = tray::clipboard_text()?;
+            let text = clipboard::text()?;
             (youtube_link(text.as_deref())?, Relation::Independent)
         }
     };
@@ -243,7 +221,7 @@ fn play(
         let is_muted = request.is_muted || matches!(relation, Relation::Following(_));
         // Released once the player is found, because the browser is ready by then.
         let focus_lock = FocusLock::acquire();
-        let browser = Browser::start(&executable, &profile, &link, is_muted, commands)?;
+        let browser = Browser::start(&executable, &profile, &link, is_muted, &wait)?;
         let next = show(
             &browser,
             focus_lock,
@@ -435,264 +413,8 @@ fn step(
             }
         }
         Relation::Following(follower) => {
-            let mut title = [0u16; 512];
-            // SAFETY: The buffer is valid. GetWindowTextW reads a stored copy, so it does not wait.
-            let length = unsafe { GetWindowTextW(window, &mut title) };
-            let title = String::from_utf16_lossy(&title[..length.max(0) as usize]);
-            return follower.step(automation, media, &title);
+            return follower.step(automation, media, &window::title(window));
         }
     }
     Ok(Change::None)
-}
-
-/// Keeps the browser from taking the keyboard focus when it starts. Otherwise the user would type
-/// into a window nobody can see. Windows lifts the lock by itself when the user switches windows.
-struct FocusLock;
-
-impl FocusLock {
-    fn acquire() -> Option<Self> {
-        // SAFETY: Takes a constant and has no other preconditions.
-        match unsafe { LockSetForegroundWindow(LSFW_LOCK) } {
-            Ok(()) => Some(Self),
-            Err(error) => {
-                eprintln!("the browser may take the keyboard focus: {error}");
-                None
-            }
-        }
-    }
-}
-
-impl Drop for FocusLock {
-    fn drop(&mut self) {
-        // SAFETY: As above.
-        if let Err(error) = unsafe { LockSetForegroundWindow(LSFW_UNLOCK) } {
-            eprintln!("cannot release the focus lock: {error}");
-        }
-    }
-}
-
-/// Terminates every process of the browser when BarLens ends, even if BarLens crashes.
-struct Job(HANDLE);
-
-impl Job {
-    fn containing(process: &Child) -> Result<Self> {
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: `limits` matches the information class and both handles are valid.
-        unsafe {
-            let job = Self(CreateJobObjectW(None, PCWSTR::null())?);
-            SetInformationJobObject(
-                job.0,
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                size_of_val(&limits) as u32,
-            )?;
-            AssignProcessToJobObject(job.0, HANDLE(process.as_raw_handle()))?;
-            Ok(job)
-        }
-    }
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        // SAFETY: The handle is owned and closed once.
-        if let Err(error) = unsafe { CloseHandle(self.0) } {
-            eprintln!("cannot close the browser job: {error}");
-        }
-    }
-}
-
-/// A browser process with the profile of BarLens. Dropping it stops the browser.
-struct Browser {
-    process: Child,
-    job: Option<Job>,
-    window: HWND,
-    is_muted: bool,
-}
-
-impl Browser {
-    fn start(
-        executable: &Path,
-        profile: &Path,
-        url: &str,
-        is_muted: bool,
-        commands: &Receiver<VideoCommand>,
-    ) -> Result<Self> {
-        // Otherwise the browser that uses it would show the video in an ordinary window.
-        if !wait_until_unused(profile, commands)? {
-            return Err(Error::new(
-                E_FAIL,
-                "影片瀏覽器的設定視窗還開著。請先關閉它，再播放影片。",
-            ));
-        }
-        let mut command = browser_command(executable, profile);
-        command
-            .arg(format!("--window-size={BROWSER_WIDTH},{BROWSER_HEIGHT}"))
-            .arg(format!("--window-position={OFFSCREEN_LEFT},0"))
-            .args([
-                "--autoplay-policy=no-user-gesture-required",
-                // Without these the browser stops rendering a window nobody can see.
-                "--disable-features=CalculateNativeWinOcclusion",
-                "--disable-backgrounding-occluded-windows",
-                "--disable-renderer-backgrounding",
-            ]);
-        if is_muted {
-            command.arg("--mute-audio");
-        }
-        let process = command.arg(format!("--app={url}")).spawn()?;
-        let mut browser = Self {
-            process,
-            job: None,
-            window: HWND::default(),
-            is_muted,
-        };
-        browser.job = Some(Job::containing(&browser.process)?);
-        let start = Instant::now();
-        while browser.window.is_invalid() {
-            if browser.process.try_wait()?.is_some() {
-                // An elevated Chromium restarts itself without elevation as another process.
-                return Err(Error::new(
-                    E_FAIL,
-                    "瀏覽器已自行結束。請不要以系統管理員身分執行 BarLens。",
-                ));
-            }
-            if start.elapsed() > BROWSER_START_TIMEOUT {
-                return Err(Error::new(E_FAIL, "瀏覽器沒有開啟視窗。"));
-            }
-            pause(commands, Duration::from_millis(20))?;
-            browser.window = find_window(browser.process.id());
-        }
-        browser.move_out_of_sight()?;
-        Ok(browser)
-    }
-
-    /// Keeps the window off the screen, the taskbar and Alt+Tab.
-    fn move_out_of_sight(&self) -> Result<()> {
-        // SAFETY: The handle may become stale, in which case the calls fail without side effects.
-        unsafe {
-            // The shell only re-reads the style when the window is shown again.
-            let _ = ShowWindow(self.window, SW_HIDE);
-            let style = GetWindowLongPtrW(self.window, GWL_EXSTYLE);
-            let style = style & !(WS_EX_APPWINDOW.0 as isize) | WS_EX_TOOLWINDOW.0 as isize;
-            SetWindowLongPtrW(self.window, GWL_EXSTYLE, style);
-            SetWindowPos(
-                self.window,
-                None,
-                OFFSCREEN_LEFT,
-                0,
-                BROWSER_WIDTH,
-                BROWSER_HEIGHT,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            )?;
-            let _ = ShowWindow(self.window, SW_SHOWNOACTIVATE);
-        }
-        Ok(())
-    }
-
-    fn is_open(&self) -> bool {
-        // SAFETY: IsWindow accepts any handle value.
-        unsafe { IsWindow(Some(self.window)) }.as_bool()
-    }
-}
-
-impl Drop for Browser {
-    fn drop(&mut self) {
-        if self.is_open() {
-            // SAFETY: Posts a parameterless message to a window that may already be gone.
-            let _ = unsafe { PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        }
-        let start = Instant::now();
-        while matches!(self.process.try_wait(), Ok(None)) && start.elapsed() < BROWSER_EXIT_TIMEOUT
-        {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        self.job = None;
-        let _ = self.process.wait();
-    }
-}
-
-fn find_window(process_id: u32) -> HWND {
-    struct Search {
-        process_id: u32,
-        found: HWND,
-    }
-    unsafe extern "system" fn visit(window: HWND, search: LPARAM) -> BOOL {
-        // SAFETY: `search` points to the `Search` below, which outlives EnumWindows.
-        let search = unsafe { &mut *(search.0 as *mut Search) };
-        let mut owner = 0;
-        let mut class = [0u16; 64];
-        // SAFETY: Both output buffers are valid for the duration of the calls.
-        let length = unsafe {
-            GetWindowThreadProcessId(window, Some(&mut owner));
-            GetClassNameW(window, &mut class)
-        };
-        let class = String::from_utf16_lossy(&class[..length.max(0) as usize]);
-        // SAFETY: Accepts any handle value.
-        let is_visible = unsafe { IsWindowVisible(window) }.as_bool();
-        if owner == search.process_id && is_visible && class == "Chrome_WidgetWin_1" {
-            search.found = window;
-            return false.into();
-        }
-        true.into()
-    }
-    let mut search = Search {
-        process_id,
-        found: HWND::default(),
-    };
-    // SAFETY: The callback only uses `search` during this call. Stopping early reports an error.
-    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut search as isize)) };
-    search.found
-}
-
-/// The folder that keeps the sign-in and the extensions. `crate::media` recognizes the browser of
-/// BarLens by this name. Brave and Edge cannot share a profile.
-fn profile_of(executable: &Path) -> Result<PathBuf> {
-    let folder = std::env::var_os("LOCALAPPDATA")
-        .ok_or_else(|| Error::new(E_FAIL, "找不到使用者的資料夾。"))?;
-    let browser = executable.file_stem().unwrap_or_default();
-    Ok(PathBuf::from(folder)
-        .join("BarLens")
-        .join(format!("barlens-video-{}", browser.display())))
-}
-
-fn browser_command(executable: &Path, profile: &Path) -> Command {
-    let mut command = Command::new(executable);
-    command
-        .arg(format!("--user-data-dir={}", profile.display()))
-        .args([
-            "--no-first-run",
-            "--no-default-browser-check",
-            // BarLens may have to end the browser, which is not a crash.
-            "--hide-crash-restore-bubble",
-            // An extension could keep the browser and its profile in use without a window.
-            "--disable-background-mode",
-        ]);
-    command
-}
-
-/// Returns whether no browser uses `profile`. A browser that is closing gets time to finish.
-fn wait_until_unused(profile: &Path, commands: &Receiver<VideoCommand>) -> Result<bool> {
-    let start = Instant::now();
-    // Chromium keeps this file open while it runs, and Windows deletes it afterwards.
-    while profile.join("lockfile").exists() {
-        if start.elapsed() > BROWSER_EXIT_TIMEOUT {
-            return Ok(false);
-        }
-        pause(commands, Duration::from_millis(50))?;
-    }
-    Ok(true)
-}
-
-fn find_browser(name: &str) -> Result<PathBuf> {
-    let relative = match name {
-        "brave" => r"BraveSoftware\Brave-Browser\Application\brave.exe",
-        "edge" => r"Microsoft\Edge\Application\msedge.exe",
-        _ => return Err(Error::new(E_INVALIDARG, "--browser 必須是 brave 或 edge。")),
-    };
-    ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .map(|folder| PathBuf::from(folder).join(relative))
-        .find(|path| path.is_file())
-        .ok_or_else(|| Error::new(E_FAIL, "找不到瀏覽器。請安裝 Brave 或 Edge。"))
 }

@@ -5,7 +5,7 @@ const GAP_DIP: i32 = 8;
 /// the notification area that contains it.
 const ROUNDING_PIXELS: i32 = 1;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Rect {
     pub left: i32,
     pub top: i32,
