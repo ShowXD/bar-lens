@@ -113,4 +113,4 @@ cargo test
 
 BarLens 的程式碼採用 [MIT License](LICENSE)。使用的 Rust 套件各有授權，都可採用 MIT；`unicode-ident` 另含 Unicode-3.0。授權不包含行情資料與影片內容。
 
-截圖中的行情是模擬資料，影片是 [Big Buck Bunny](https://peach.blender.org/)，© 2008 Blender Foundation，採用 [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)。
+截圖中的行情是模擬資料。工作列截圖中的影片是 Twitch 實況，著作權屬於原作者，不在 MIT 授權範圍內；放大畫面的影片是 [Big Buck Bunny](https://peach.blender.org/)，© 2008 Blender Foundation，採用 [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)。
