@@ -144,6 +144,55 @@ impl Card {
     }
 }
 
+/// Where a text of this size hides the least of the chart, as one of a few places. Stays at
+/// `previous` unless another one is much better, so that the text does not jump back and forth.
+/// All sizes are shares of the chart, and `taken` are areas with other texts.
+pub fn free_place(
+    lines: &[Line],
+    taken: &[(Point, Point)],
+    (width, height): (f64, f64),
+    previous: Option<Point>,
+) -> Point {
+    /// How much further away the places are from each other horizontally.
+    const ASPECT: f64 = 3.0;
+    const STEPS_PER_LINE: usize = 8;
+    let hidden_length = |place: Point| {
+        let (right, bottom) = (place.x + width, place.y + height);
+        let is_taken = taken.iter().any(|(from, to)| {
+            place.x < to.x && right > from.x && place.y < to.y && bottom > from.y
+        });
+        let hidden = lines.iter().map(|Line { from, to, .. }| {
+            let (x, y) = (to.x - from.x, to.y - from.y);
+            let steps = (0..STEPS_PER_LINE).filter(|step| {
+                let share = (*step as f64 + 0.5) / STEPS_PER_LINE as f64;
+                let (x, y) = (from.x + x * share, from.y + y * share);
+                (place.x..right).contains(&x) && (place.y..bottom).contains(&y)
+            });
+            (x * ASPECT).hypot(y) * steps.count() as f64 / STEPS_PER_LINE as f64
+        });
+        // Longer than any chart.
+        hidden.sum::<f64>() + if is_taken { 1000.0 } else { 0.0 }
+    };
+    // The middle comes first, for charts that leave the choice.
+    let places = [0.5, 0.25, 0.75, 0.0, 1.0].into_iter().flat_map(|x| {
+        [0.5, 0.0, 1.0].map(|y| Point {
+            x: x * (1.0 - width).max(0.0),
+            y: y * (1.0 - height).max(0.0),
+        })
+    });
+    let mut best = (f64::INFINITY, Point { x: 0.0, y: 0.0 });
+    for place in places {
+        let hidden = hidden_length(place);
+        if hidden < best.0 {
+            best = (hidden, place);
+        }
+    }
+    match previous {
+        Some(previous) if hidden_length(previous) * 0.7 <= best.0 => previous,
+        _ => best.1,
+    }
+}
+
 fn price_text(price: f64, decimals: usize) -> String {
     let text = format!("{price:.decimals$}");
     let whole_length = text.find('.').unwrap_or(text.len());
@@ -242,6 +291,34 @@ mod tests {
             provider: MarketProviderStatus::Available,
             is_mock: false,
         }
+    }
+
+    #[test]
+    fn keeps_texts_off_the_chart() {
+        let line = |from: (f64, f64), to: (f64, f64)| Line {
+            from: Point {
+                x: from.0,
+                y: from.1,
+            },
+            to: Point { x: to.0, y: to.1 },
+            trend: Trend::Up,
+        };
+        let size = (0.4, 0.6);
+        let rising = [line((0.0, 1.0), (1.0, 0.0))];
+        let falling = [line((0.0, 0.0), (1.0, 1.0))];
+        let is_left = |lines, taken: &[_], previous| {
+            let place = free_place(lines, taken, size, previous);
+            (place.x < 0.2, place.y < 0.2)
+        };
+        assert_eq!(is_left(&rising, &[], None), (true, true));
+        assert_eq!(is_left(&falling, &[], None), (true, false));
+        let corner = (Point { x: 0.0, y: 0.8 }, Point { x: 0.3, y: 1.0 });
+        assert_eq!(is_left(&falling, &[corner], None), (false, true));
+
+        let middle = Point { x: 0.3, y: 0.2 };
+        assert_eq!(free_place(&[], &[], size, None), middle);
+        let flat = [line((0.0, 0.5), (1.0, 0.5))];
+        assert_eq!(free_place(&flat, &[], size, Some(middle)), middle);
     }
 
     #[test]
