@@ -4,9 +4,10 @@ use std::cell::Cell;
 
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DT_CENTER,
-    DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FF_DONTCARE, FW_NORMAL, FillRect,
-    HDC, HGDIOBJ, InvalidateRect, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
+    DRAW_TEXT_FORMAT, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW,
+    EndPaint, FF_DONTCARE, FW_NORMAL, FillRect, HDC, HGDIOBJ, InvalidateRect, PAINTSTRUCT,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -333,6 +334,19 @@ fn draw(canvas: HDC, window: HWND, bar: Bar) -> Result<()> {
 
 /// Draws one line in the middle of `area`.
 pub fn draw_text(canvas: HDC, area: Rect, font: PCWSTR, height: i32, color: COLORREF, text: &str) {
+    draw_line(canvas, area, font, height, color, text, DT_CENTER);
+}
+
+/// Draws one line at the side of `area` that `alignment` names.
+pub fn draw_line(
+    canvas: HDC,
+    area: Rect,
+    font: PCWSTR,
+    height: i32,
+    color: COLORREF,
+    text: &str,
+    alignment: DRAW_TEXT_FORMAT,
+) {
     let mut text: Vec<u16> = text.encode_utf16().collect();
     let mut area = to_native(area);
     // SAFETY: Callers pass static font names. The font is deselected and deleted before returning.
@@ -360,14 +374,14 @@ pub fn draw_text(canvas: HDC, area: Rect, font: PCWSTR, height: i32, color: COLO
             canvas,
             &mut text,
             &mut area,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            alignment | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
         SelectObject(canvas, previous);
         let _ = DeleteObject(font.into());
     }
 }
 
-fn fill(canvas: HDC, area: Rect, color: COLORREF) {
+pub fn fill(canvas: HDC, area: Rect, color: COLORREF) {
     // SAFETY: The brush is used only here and deleted once.
     unsafe {
         let brush = CreateSolidBrush(color);

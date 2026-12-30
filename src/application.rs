@@ -21,12 +21,15 @@ use crate::host::{self, EmbeddedHost, WidgetHost};
 use crate::layout::Rect;
 use crate::menu::{self, MenuChoice, MenuCommand, MenuEvent, Submenus};
 use crate::overlay::{self, CLOSE_VIDEO, OverlayHost, Source, VIDEO_CLICKED};
+use crate::picker::{
+    self, Category, Choice, Entries, Entry, PICKER_CHOSEN, PICKER_CLOSED, PICKER_RELEASED, Picker,
+};
 use crate::placement::{self, Place};
 use crate::platform::{self, post, start_timer};
 use crate::preview::{self, SourceStatus, WindowSource};
 use crate::quotes::{self, Instrument, MarketProviderStatus};
 use crate::render::Renderer;
-use crate::season::Season;
+use crate::season::{Episode, Season};
 use crate::sessions::{Calendar, Day};
 use crate::tabs::{self, TabId};
 use crate::taskbar::{self, TaskbarMonitor, Taskbars};
@@ -49,6 +52,7 @@ const HOLIDAYS_CHANGED: u32 = WM_APP + 6;
 const QUOTES_CHANGED: u32 = WM_APP + 7;
 const AUTOSTART_FAILED: u32 = WM_APP + 8;
 const TABS_LISTED: u32 = WM_APP + 9;
+const SEASON_CHANGED: u32 = WM_APP + 10;
 
 const INSTRUMENT_SETTING: &str = "Instrument";
 /// In percent.
@@ -62,9 +66,6 @@ const CHART_TIMER: usize = 2;
 const CHART_INTERVAL_MILLISECONDS: u32 = 10_000;
 const HOVER_TIMER: usize = 3;
 const HOVER_INTERVAL_MILLISECONDS: u32 = 200;
-const MENU_TIMER: usize = 4;
-/// A hung browser must not keep the menu from opening.
-const MENU_DELAY_MILLISECONDS: u32 = 500;
 
 struct Application {
     controller: HWND,
@@ -89,8 +90,10 @@ struct Application {
     video_area: Option<Rect>,
     /// The tab that the video follows.
     followed: Option<TabId>,
-    /// Where the tabs for the requested menu arrive.
-    tabs: Option<Receiver<Vec<(TabId, String)>>>,
+    /// The window in which the user chooses a video.
+    picker: Option<Picker>,
+    /// Where the tabs for the picker arrive.
+    tabs: Option<Receiver<Entries>>,
     season: Season,
     /// `None` until the video plays.
     controls: Option<VideoControls>,
@@ -414,6 +417,10 @@ impl Application {
         matches!(&self.host, Some(host) if host.window() == window)
     }
 
+    fn is_picker(&self, window: HWND) -> bool {
+        matches!(&self.picker, Some(picker) if picker.window() == window)
+    }
+
     fn is_overlay(&self, window: HWND) -> bool {
         matches!(&self.overlay, Some(overlay) if overlay.window() == window)
     }
@@ -421,7 +428,7 @@ impl Application {
     fn click_video(&mut self, position: LPARAM) {
         if let Some(source) = self.previewed() {
             if source.status() == SourceStatus::Closed {
-                post(self.controller, OPEN_MENU);
+                self.open_picker(Some(Category::Windows));
             } else if let Err(error) = source.activate() {
                 eprintln!("cannot return to the previewed window: {error}");
                 self.tray.show_error("無法切換到視窗", &error.message());
@@ -497,8 +504,6 @@ impl Application {
             }
             MenuChoice::Instrument(index) => self.show_instrument(&instruments[index]),
             MenuChoice::Command(command) => self.follow_command(command),
-            // `open_menu` owns these lists.
-            MenuChoice::Tab(_) | MenuChoice::Episode(_) | MenuChoice::Window(_) => {}
         }
     }
 
@@ -506,6 +511,7 @@ impl Application {
         match command {
             MenuCommand::PlayClipboard => self.play_video(VideoChoice::Clipboard),
             MenuCommand::TakeOver => self.play_video(VideoChoice::TakeOver),
+            MenuCommand::ChooseVideo => self.open_picker(None),
             MenuCommand::TogglePlaying => self.control_video(VideoCommand::TogglePlaying),
             MenuCommand::ToggleMute => self.control_video(VideoCommand::ToggleMute),
             MenuCommand::VolumeUp => self.change_volume(VOLUME_STEP),
@@ -537,38 +543,111 @@ impl Application {
             .show_error("無法變更自動啟動", "請稍後從選單再試一次。");
     }
 
-    /// Opens the menu once the tabs of the browsers are known. Asking for them can block.
-    fn request_menu(&mut self) {
+    /// Shows the window with the choices, which arrive while it is open.
+    fn open_picker(&mut self, category: Option<Category>) {
+        if self.picker.is_none() {
+            match Picker::open() {
+                Ok(picker) => self.picker = Some(picker),
+                Err(error) => {
+                    eprintln!("cannot show the choices: {error}");
+                    self.tray.show_error("無法選擇影片", &error.message());
+                    return;
+                }
+            }
+        }
         self.season.request();
-        let (sender, tabs) = channel();
-        self.tabs = Some(tabs);
-        let controller = self.controller.0 as isize;
-        std::thread::spawn(move || {
-            let tabs = tabs::video_tabs().unwrap_or_else(|error| {
-                eprintln!("cannot list the tabs: {error}");
-                Vec::new()
-            });
-            // Fails when the menu did not wait any longer.
-            let _ = sender.send(tabs);
-            post(HWND(controller as _), TABS_LISTED);
-        });
-        if let Err(error) = start_timer(self.controller, MENU_TIMER, MENU_DELAY_MILLISECONDS) {
-            eprintln!("cannot limit the wait for the tabs: {error}");
+        self.request_tabs();
+        self.list_season();
+        self.list_windows();
+        if let Some(picker) = &self.picker {
+            picker.show(category);
         }
     }
 
-    /// The tabs for the requested menu, or `None` when it should not open now.
-    fn take_tabs(&mut self, is_late: bool) -> Option<Vec<(TabId, String)>> {
-        let listed = self.tabs.as_ref()?.try_recv().ok();
-        let tabs = listed.or_else(|| is_late.then(Vec::new))?;
-        self.tabs = None;
-        // SAFETY: As in `request_menu`. The timer may have ended already.
-        let _ = unsafe { KillTimer(Some(self.controller), MENU_TIMER) };
-        Some(tabs)
+    /// Asks the browsers in the background, because one that hangs would block.
+    fn request_tabs(&mut self) {
+        let (sender, tabs) = channel();
+        self.tabs = Some(tabs);
+        let controller = self.controller.0 as isize;
+        let followed = self.followed.clone();
+        std::thread::spawn(move || {
+            let tabs = tabs::video_tabs().map_err(|error| {
+                eprintln!("cannot list the tabs: {error}");
+                "無法讀取瀏覽器的分頁"
+            });
+            let entry = |(tab, title)| Entry {
+                text: title,
+                detail: String::new(),
+                is_current: Some(&tab) == followed.as_ref(),
+                choice: Choice::Tab(tab),
+            };
+            let entries = tabs.and_then(|tabs| {
+                if tabs.is_empty() {
+                    return Err("瀏覽器中沒有 YouTube 或 Twitch 的分頁");
+                }
+                Ok(tabs.into_iter().map(entry).collect())
+            });
+            // Fails when a later request has replaced this one.
+            let _ = sender.send(entries);
+            post(HWND(controller as _), TABS_LISTED);
+        });
+    }
+
+    fn list_tabs(&mut self) {
+        if let Some(entries) = self.tabs.as_ref().and_then(|tabs| tabs.try_recv().ok()) {
+            self.tabs = None;
+            if let Some(picker) = &self.picker {
+                picker.set_entries(Category::Tabs, entries);
+            }
+        }
+    }
+
+    fn list_season(&mut self) {
+        if let Some(picker) = &self.picker {
+            let entry = |episode: &Episode| Entry {
+                text: episode.text.clone(),
+                detail: episode.detail.clone(),
+                is_current: false,
+                choice: Choice::Episode(episode.link.clone()),
+            };
+            let episodes = self.season.episodes();
+            let entries = episodes.map(|episodes| episodes.iter().map(entry).collect());
+            picker.set_entries(Category::Season, entries);
+        }
+    }
+
+    fn list_windows(&self) {
+        if let Some(picker) = &self.picker {
+            let entry = |(source, title)| Entry {
+                text: title,
+                detail: String::new(),
+                is_current: Some(&source) == self.previewed(),
+                choice: Choice::Window(source),
+            };
+            let entries = preview::sources().into_iter().map(entry).collect();
+            picker.set_entries(Category::Windows, Ok(entries));
+        }
+    }
+
+    /// Closes the window with the choices and follows the one of the user, if there is one.
+    fn close_picker(&mut self) {
+        let Some(picker) = self.picker.take() else {
+            return;
+        };
+        match picker.take_choice() {
+            Some(Choice::Episode(link)) => self.play_video(VideoChoice::Link(link)),
+            Some(Choice::Tab(tab)) if self.followed.as_ref() != Some(&tab) => {
+                self.play_video(VideoChoice::Follow(tab));
+            }
+            Some(Choice::Window(source)) => self.preview_window(source),
+            _ => return,
+        }
+        self.remeasure();
+        self.update();
     }
 
     /// Returns whether the user wants to quit.
-    fn open_menu(&mut self, mut tabs: Vec<(TabId, String)>) -> bool {
+    fn open_menu(&mut self) -> bool {
         let has_video = self
             .video
             .as_ref()
@@ -595,39 +674,17 @@ impl Application {
                 .collect(),
         };
         chart_places.push(("不顯示".into(), self.chart_place.is_none()));
-        let mut sources = preview::sources();
-        let windows: Vec<_> = sources
-            .iter()
-            .map(|(source, title)| (title.clone(), Some(source) == self.previewed()))
-            .collect();
         // The list may change while the menu is open.
         let instruments = self.fugle.instruments();
         let shown = self.shown_instrument();
-        let episodes = self.season.episodes().map(<[_]>::to_vec);
         let submenus = Submenus {
             video_places,
             chart_places,
-            tabs: tabs
-                .iter()
-                .map(|(tab, title)| {
-                    (
-                        preview::short_title(title),
-                        Some(tab) == self.followed.as_ref(),
-                    )
-                })
-                .collect(),
-            season: episodes.as_ref().map_err(|reason| *reason).map(|episodes| {
-                let texts = episodes.iter().map(|episode| episode.text.clone());
-                texts.map(|text| (text, false)).collect()
-            }),
-            windows,
             instruments: instruments
                 .iter()
                 .map(|instrument| (instrument.name.to_string(), instrument.id == shown.id))
                 .collect(),
         };
-        // Also away from the widget.
-        self.wheel.listen(self.controller, true);
         let choice = menu::show(
             self.controller,
             has_video,
@@ -645,30 +702,22 @@ impl Application {
             eprintln!("cannot show the menu: {error}");
             None
         });
-        self.wheel.listen(self.controller, false);
         match choice {
             Some(MenuChoice::Command(MenuCommand::Quit)) => return true,
-            Some(MenuChoice::Tab(index)) => {
-                let tab = tabs.swap_remove(index).0;
-                if self.followed.as_ref() != Some(&tab) {
-                    self.play_video(VideoChoice::Follow(tab));
-                }
-            }
-            Some(MenuChoice::Episode(index)) => {
-                if let Ok(mut episodes) = episodes {
-                    self.play_video(VideoChoice::Link(episodes.swap_remove(index).link));
-                }
-            }
-            Some(MenuChoice::Window(index)) => self.preview_window(sources.swap_remove(index).0),
             Some(choice) => self.adjust(choice, &places, &instruments),
             None => {}
         }
-        // Catch up with the messages that were lost while the menu was open.
+        self.catch_up();
+        false
+    }
+
+    /// Makes up for the messages that got lost while Windows ran a message loop of its own.
+    fn catch_up(&mut self) {
+        self.list_tabs();
         self.remeasure();
         self.update_video();
         self.update_quotes();
         self.update();
-        false
     }
 
     /// Hides the video at once. The browser closes in the background.
@@ -737,6 +786,7 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
     window::register_class(CONTROLLER_CLASS, controller_procedure)?;
     host::register_class()?;
     overlay::register_class()?;
+    picker::register_class()?;
     // Declared before the controller, so that waiting for the browser happens after the controller
     // is gone. The watchdog would otherwise take the wait for a hang.
     let mut application;
@@ -767,8 +817,9 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
         video_place: Place::load_video(),
         video_area: None,
         followed: None,
+        picker: None,
         tabs: None,
-        season: Season::default(),
+        season: Season::new(controller.0, SEASON_CHANGED),
         controls: None,
     };
     application.remeasure();
@@ -800,21 +851,16 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
                 application.remeasure();
             }
             OPEN_MENU if message.hwnd == controller.0 => {
-                application.request_menu();
-            }
-            TABS_LISTED if message.hwnd == controller.0 => {
-                if let Some(tabs) = application.take_tabs(false)
-                    && application.open_menu(tabs)
-                {
+                if application.open_menu() {
                     break Ok(());
                 }
             }
-            WM_TIMER if message.hwnd == controller.0 && message.wParam.0 == MENU_TIMER => {
-                let tabs = application.take_tabs(true);
-                if tabs.is_some_and(|tabs| application.open_menu(tabs)) {
-                    break Ok(());
-                }
+            TABS_LISTED if message.hwnd == controller.0 => application.list_tabs(),
+            SEASON_CHANGED if message.hwnd == controller.0 => application.list_season(),
+            PICKER_CHOSEN | PICKER_CLOSED if application.is_picker(message.hwnd) => {
+                application.close_picker();
             }
+            PICKER_RELEASED if application.is_picker(message.hwnd) => application.catch_up(),
             AUTOSTART_FAILED if message.hwnd == controller.0 => {
                 application.report_autostart_failure();
             }

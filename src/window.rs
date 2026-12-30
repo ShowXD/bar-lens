@@ -8,7 +8,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetClientRect,
     GetCursorPos, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, IsWindow, IsWindowVisible,
-    RegisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WS_EX_TRANSPARENT, WindowFromPoint,
+    LoadIconW, RegisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WS_EX_TRANSPARENT,
+    WindowFromPoint,
 };
 use windows::core::{BOOL, Error, PCWSTR, Result, w};
 
@@ -74,6 +75,9 @@ pub fn register_class(name: PCWSTR, procedure: Procedure) -> Result<()> {
         lpfnWndProc: Some(procedure),
         // SAFETY: Both calls take constants and return handles that need no cleanup.
         hInstance: unsafe { GetModuleHandleW(None)? }.into(),
+        // The first resource. Windows shares it and picks the size, also for the title bar.
+        hIcon: unsafe { LoadIconW(Some(GetModuleHandleW(None)?.into()), PCWSTR(1 as _)) }
+            .unwrap_or_default(),
         hbrBackground: HBRUSH(unsafe { GetStockObject(BLACK_BRUSH) }.0),
         lpszClassName: name,
         ..Default::default()

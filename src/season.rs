@@ -6,12 +6,12 @@ use std::ops::Range;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::E_INVALIDARG;
+use windows::Win32::Foundation::{E_INVALIDARG, HWND};
 use windows::core::{Error, Result};
 
 use crate::anigamer;
 use crate::http;
-use crate::preview::short_title;
+use crate::platform::post;
 use crate::sessions::Day;
 
 const SERVER: &str = "ani.gamer.com.tw";
@@ -26,19 +26,20 @@ const RELEASE_TIMES: [Range<i64>; 4] = [
     20 * 60 + 25..21 * 60,
     22 * 60 + 55..24 * 60,
 ];
-/// The menu has no more identifiers for them. A season has about half as many.
-const MAXIMUM_EPISODES: usize = 100;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Episode {
     pub link: String,
-    /// For the menu.
+    /// The day and the name.
     pub text: String,
+    /// The number of the episode and its views.
+    pub detail: String,
 }
 
-/// The list for the menu, which never waits for it.
-#[derive(Default)]
+/// The latest list, which nobody has to wait for.
 pub struct Season {
+    /// Gets a message after every attempt to read the page.
+    window: HWND,
+    message: u32,
     episodes: Vec<Episode>,
     updated: Option<Instant>,
     requested: Option<Instant>,
@@ -46,7 +47,18 @@ pub struct Season {
 }
 
 impl Season {
-    /// Keeps a list ready for the menu. Has to be called regularly.
+    pub fn new(window: HWND, message: u32) -> Self {
+        Self {
+            window,
+            message,
+            episodes: Vec::new(),
+            updated: None,
+            requested: None,
+            update: None,
+        }
+    }
+
+    /// Keeps a list ready. Has to be called regularly.
     pub fn keep_updated(&mut self, now: i64) {
         self.receive();
         let was_just_requested = self
@@ -74,9 +86,11 @@ impl Season {
         self.requested = Some(Instant::now());
         let (sender, update) = channel();
         self.update = Some(update);
+        let (window, message) = (self.window.0 as isize, self.message);
         std::thread::spawn(move || {
             // Fails when BarLens has ended meanwhile.
             let _ = sender.send(read());
+            post(HWND(window as _), message);
         });
     }
 
@@ -102,9 +116,9 @@ impl Season {
         if !self.episodes.is_empty() {
             Ok(&self.episodes)
         } else if self.update.is_some() {
-            Err("載入中，請稍後再開啟選單")
+            Err("載入中…")
         } else {
-            Err("無法取得")
+            Err("無法取得，稍後會自動重試")
         }
     }
 }
@@ -140,15 +154,15 @@ fn parse(page: &str) -> Vec<Episode> {
             let views = text_after(card, "class='anime-watch-number'")?;
             let day = between(card, "class='anime-date-info ", "</span>")?;
             let day = day.rsplit("</svg>").next()?.split('(').next()?.trim();
-            let text = format!("{day} {}　{number}・{views}", short_title(&name));
+            let text = format!("{day}　{name}");
+            let detail = format!("{number}・{views}");
             let number = episode_number(&number);
             let average = view_count(&views) as f64 / episodes_this_season(number, day);
             let order = Reverse((average as u64, (number * 10.0) as u64));
-            Some((order, Episode { link, text }))
+            Some((order, Episode { link, text, detail }))
         })
         .collect();
     episodes.sort_by_key(|(order, _)| *order);
-    episodes.truncate(MAXIMUM_EPISODES);
     episodes.into_iter().map(|(_, episode)| episode).collect()
 }
 
@@ -248,15 +262,18 @@ mod tests {
             card("4", "戊", "100萬", "12/31").replace("第2集", "第24集"),
             card("5", "己", "1.5萬", "12/31").replace("第2集", "第1集"),
         ]));
-        let texts: Vec<_> = episodes.iter().map(|episode| &*episode.text).collect();
+        let texts = episodes.iter();
+        let texts: Vec<_> = texts
+            .map(|episode| (&*episode.text, &*episode.detail))
+            .collect();
         assert_eq!(
             texts,
             [
-                "12/31 丁　第2集・300萬",
-                "12/31 戊　第24集・100萬",
-                "12/31 己　第1集・1.5萬",
-                "01/02 乙 & '丙'　第2集・1.5萬",
-                "01/02 甲　第2集・9481",
+                ("12/31　丁", "第2集・300萬"),
+                ("12/31　戊", "第24集・100萬"),
+                ("12/31　己", "第1集・1.5萬"),
+                ("01/02　乙 & '丙'", "第2集・1.5萬"),
+                ("01/02　甲", "第2集・9481"),
             ]
         );
         assert_eq!(
@@ -271,12 +288,6 @@ mod tests {
         assert!(parse(&page(&[no_day, card("1x", "甲", "1", "01/02")])).is_empty());
         assert!(parse(&card("1", "甲", "1", "01/02")).is_empty());
         assert!(parse("id='blockVideoInSeason'").is_empty());
-    }
-
-    #[test]
-    fn limits_the_list() {
-        let cards = vec![card("1", "甲", "1", "01/02"); MAXIMUM_EPISODES + 1];
-        assert_eq!(parse(&page(&cards)).len(), MAXIMUM_EPISODES);
     }
 
     #[test]
@@ -322,7 +333,7 @@ mod tests {
     #[ignore = "needs the internet"]
     fn reads_the_real_page() {
         for episode in read().unwrap() {
-            println!("{} {}", episode.link, episode.text);
+            println!("{} {} {}", episode.link, episode.text, episode.detail);
         }
     }
 }
