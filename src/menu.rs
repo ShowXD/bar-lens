@@ -46,6 +46,7 @@ pub enum MenuChoice {
     VideoPlace(usize),
     ChartPlace(usize),
     Tab(usize),
+    Episode(usize),
     Window(usize),
     Instrument(usize),
 }
@@ -62,6 +63,7 @@ const FIRST_VIDEO_PLACE: usize = 100;
 const FIRST_CHART_PLACE: usize = 200;
 const FIRST_INSTRUMENT: usize = 300;
 const FIRST_TAB: usize = 600;
+const FIRST_EPISODE: usize = 900;
 const FIRST_WINDOW: usize = 1000;
 const RETURN_KEY: usize = 0x0d;
 
@@ -125,6 +127,12 @@ impl MenuBuilder {
             unsafe { AppendMenuW(menu.0, flags, first + index, &HSTRING::from(literal(text)))? };
         }
         Ok(())
+    }
+
+    /// Adds a text that cannot be chosen.
+    fn note(menu: &Menu, text: &str) -> Result<()> {
+        // SAFETY: The text outlives the call, which copies it.
+        unsafe { AppendMenuW(menu.0, MF_GRAYED, 0, &HSTRING::from(text)) }
     }
 
     fn command(
@@ -406,6 +414,8 @@ pub struct Submenus {
     pub chart_places: Vec<MenuItem>,
     /// The YouTube and Twitch tabs of the browsers.
     pub tabs: Vec<MenuItem>,
+    /// The episodes of this season on 動畫瘋, or why there are none.
+    pub season: std::result::Result<Vec<MenuItem>, &'static str>,
     pub windows: Vec<MenuItem>,
     pub instruments: Vec<MenuItem>,
 }
@@ -460,6 +470,14 @@ pub fn show(
         '\u{E77F}',
         w!("播放剪貼簿中的網址(&P)"),
     )?;
+    let season = MenuBuilder::menu()?;
+    match &submenus.season {
+        Ok(episodes) => MenuBuilder::choices(&season, episodes, FIRST_EPISODE, usize::MAX)?,
+        Err(reason) => MenuBuilder::note(&season, reason)?,
+    }
+    let anigamer = MenuBuilder::menu()?;
+    builder.submenu(&anigamer, season, '\u{E787}', w!("本季新番(&N)"))?;
+    builder.submenu(&video, anigamer, '\u{E8B2}', w!("動畫瘋(&A)"))?;
     let windows = MenuBuilder::menu()?;
     MenuBuilder::choices(&windows, &submenus.windows, FIRST_WINDOW, usize::MAX)?;
     builder.submenu(&video, windows, '\u{E7C4}', w!("預覽視窗(&W)"))?;
@@ -574,6 +592,9 @@ pub fn show(
     // Chosen with the letter of the item, or by dragging the mouse to it.
     if let Some(choice) = adjustment(choice.0 as usize) {
         return Ok(Some(choice));
+    }
+    if let Some(index) = (choice.0 as usize).checked_sub(FIRST_EPISODE) {
+        return Ok(Some(MenuChoice::Episode(index)));
     }
     if let Some(index) = (choice.0 as usize).checked_sub(FIRST_TAB) {
         return Ok(Some(MenuChoice::Tab(index)));

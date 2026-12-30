@@ -28,6 +28,7 @@ mod player;
 mod preview;
 mod quotes;
 mod render;
+mod season;
 mod sessions;
 mod sites;
 mod tabs;
