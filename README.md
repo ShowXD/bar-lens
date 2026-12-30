@@ -2,7 +2,7 @@
 
 BarLens 是以 Rust 開發的 Windows 11 工作列小工具，讓你不必開啟額外視窗，就能直接在工作列看到走勢圖與影片。
 
-> **目前狀態：開發中，尚未發布，需要從原始碼建置。** 進度見 [ROADMAP.md](ROADMAP.md)。
+> **目前狀態：開發中的個人專案。** 只在一台電腦上測試過，進度見 [ROADMAP.md](ROADMAP.md)。
 
 ## 功能
 
@@ -26,7 +26,7 @@ BarLens 不是看盤軟體，不提供下單功能，也不會要求交易權限
 
 ## 使用方式
 
-1. [建置](#從原始碼建置)後執行 `target\release\barlens.exe`。
+1. [從原始碼建置](#從原始碼建置)後執行 `target\release\barlens.exe`，或從 GitHub Releases 下載 `barlens.exe`。`main-build` 是最新的預覽版。執行檔沒有數位簽章，Windows 可能顯示警告。
 2. 在通知區的 BarLens 圖示上按左鍵或右鍵開啟選單。
 3. 從「設定 → Fugle 金鑰」輸入金鑰，再從「設定 → 自選股票」輸入代號，例如 `2330 0050`。
 4. 第一次播放影片之前，可從「設定 → 影片瀏覽器」登入 YouTube、Twitch 或安裝擴充功能。
@@ -89,6 +89,8 @@ cargo test
 - Windows 11 沒有提供把第三方元件放進工作列的公開 API。BarLens 依賴未公開的工作列行為，Windows 更新後可能失效。
 - BarLens 不修改系統檔案，也不使用 DLL Injection。
 - 行情僅供參考，不構成投資建議。
+- BarLens 是個人專案，與 Microsoft、Fugle、YouTube、Twitch 沒有關聯。
+- 影片功能供個人、非商業用途。它只顯示網頁中的播放器，各平台的條款沒有明確說明是否允許，使用前請自行確認，見 [ARCHITECTURE.md](ARCHITECTURE.md#live-preview)。BarLens 不下載影片，也不繞過內容保護或年齡驗證。
 
 ## 文件
 
@@ -101,4 +103,4 @@ cargo test
 
 ## 授權
 
-尚未決定，會在 Repository 公開之前確認。在那之前，本專案未授予任何使用、修改或散布的權利。
+BarLens 的程式碼採用 [MIT License](LICENSE)。使用的 Rust 套件各有授權，都可採用 MIT；`unicode-ident` 另含 Unicode-3.0。授權不包含行情資料與影片內容。
