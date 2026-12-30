@@ -119,7 +119,7 @@ Windows Platform（唯一含 unsafe 的層）
 | --- | --- |
 | 啟動、協調所有元件的 UI thread | `main`、`application` |
 | 顯示元件的視窗 | `host`（嵌入工作列）、`overlay`（工作列前方）、`control_bar`、`preview` |
-| 選單與輸入 | `menu`、`tray`、`input`、`wheel`、`glyph` |
+| 選單與輸入 | `menu`、`picker`、`tray`、`input`、`wheel`、`glyph` |
 | 走勢圖 | `chart`（計算內容）、`render`（繪圖）、`quotes`、`sessions`、`holidays` |
 | Fugle 行情 | `fugle`、`key`、`watchlist` |
 | 影片 | `video`（工作執行緒）、`browser`（瀏覽器程序）、`player`、`follow`（同步）、`tabs`（讀取分頁）、`media`、`sites`（各網站的共同介面）、`youtube`、`twitch` |
@@ -232,12 +232,13 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
 - `build.rs` 以 Windows SDK 的 `rc.exe` 把 `barlens.ico` 與版本資訊編入執行檔，供工作管理員、通知區與輸入視窗使用，不需要額外的依賴。
 - 選單使用系統選單。圖示取自 Windows 11 內建的 Segoe Fluent Icons，開啟時依 DPI 與深淺色繪製。
 - 深色選單使用 `uxtheme.dll` 序號 135（`SetPreferredAppMode`）與 136（`FlushMenuThemes`）。這兩個函式沒有公開文件，在 build 26300.10251 有效 `[實測]`（E1，2026-12-28）。找不到時選單維持淺色；如果日後序號改為其他函式，行為無法預期 `[推論]`，更新 Windows 後需要複查。
+- 選擇影片視窗（`src/picker.rs`）屬於 UI thread，清單由工作執行緒讀取。使用者拖曳視窗或開啟它的系統選單時，Windows 會執行自己的訊息迴圈，BarLens 的訊息在這段期間遺失，因此結束後重新量測並更新，與選單關閉後相同。使用者拖曳後回報正常（build 26300.10251，E1，2026-12-30）。
 
 ## Live Preview
 
 - 使用 Overlay Host 與 DWM Thumbnail。`rcSource` 可指定來源區域，`fSourceClientAreaOnly` 可只取工作區。`[文件]` [DWM_THUMBNAIL_PROPERTIES](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ns-dwmapi-dwm_thumbnail_properties)
 - 來源被遮蔽時縮圖持續更新；最小化時停在最後畫面；關閉後變黑，縮圖 handle 同時失效；來源縮放後必須重新設定 `rcSource` `[實測]`（E1，2026-12-24，本機測試視窗）。程式以 `SetWindowDisplayAffinity` 禁止擷取時，BarLens 以 `GetWindowDisplayAffinity` 偵測並移除縮圖 `[實測]`（E1，2026-12-24，本機測試視窗）；DRM 內容的畫面 `[未驗證]`，不嘗試繞過。
-- 視窗預覽以 `ShowWindowAsync` 還原來源，不等待對方程式，避免卡住 UI thread。視窗以控制代碼與程序識別碼共同辨識，因為 Windows 會重複使用控制代碼。視窗標題只顯示在選單中，不寫入日誌。
+- 視窗預覽以 `ShowWindowAsync` 還原來源，不等待對方程式，避免卡住 UI thread。視窗以控制代碼與程序識別碼共同辨識，因為 Windows 會重複使用控制代碼。視窗標題只顯示在選擇影片視窗中，不寫入日誌。
 - 瀏覽器的子母畫面視窗不會比原分頁存活更久，關閉分頁就會一起關閉 `[文件]`（[Chrome](https://developer.chrome.com/docs/web-platform/document-picture-in-picture)、[WICG](https://wicg.github.io/document-picture-in-picture/)，2026-12-24 查證）。因此只靠縮圖時，來源分頁必須保持開啟。
 - 使用 YouTube 內嵌播放器 API 的做法受到限制：內嵌播放器至少 200×200 px、不得遮蓋、須以 HTTP Referer 表明身分 `[文件]`（[Required Minimum Functionality](https://developers.google.com/youtube/terms/required-minimum-functionality)，2026-12-24 查證），也不得在播放器未顯示時播放 `[文件]`（[Developer Policies](https://developers.google.com/youtube/terms/developer-policies)，2026-12-24 查證）。工作列高 48 px，放不下符合規定的播放器。
 - **採用做法：螢幕外的瀏覽器視窗。** BarLens 以獨立的使用者資料夾開啟一個 Edge 應用程式視窗，移到螢幕外，再用 DWM Thumbnail 顯示。使用者自己的瀏覽器與分頁可以關閉。`[實測]`（E1，2026-12-24，本機合成影片）：
@@ -262,11 +263,11 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
   - 不得以自動化方式存取服務，條文舉例為 robots、botnets、scrapers `[文件]`。以 UI Automation 尋找播放器或按下按鈕（#12）是否算在內，條款沒有說明。
   - 以上是條文整理，不是法律意見。公開發布前必須重新確認。
 - **從選單播放。** 通知區圖示的選單可播放剪貼簿中的網址。只有選擇該項目時才讀取剪貼簿，而且只接受 YouTube 與 Twitch 的 HTTPS 網址；內容不寫入記錄。讀取可能要等待擁有剪貼簿的程式，因此在影片的工作執行緒進行。新影片會等舊的瀏覽器關閉後才啟動。
-- **接手與跟隨瀏覽器中的影片。** 只在使用者開啟選單、選擇接手或跟隨期間讀取，網址與標題不寫入記錄。
+- **接手與跟隨瀏覽器中的影片。** 只在使用者開啟選擇影片視窗、選擇接手或跟隨期間讀取，網址與標題不寫入記錄。
   - 播放狀態、進度與控制使用系統媒體控制（[GlobalSystemMediaTransportControlsSession](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssession)）。它不提供網址 `[文件]`，因此另以 UI Automation 讀取網址列，再用標題比對是哪個分頁。背景分頁沒有網址列，無法讀取。
   - BarLens 的瀏覽器有自己的識別名稱，內含縮短後的設定檔資料夾名稱，可和使用者的瀏覽器區分 `[實測]`（E1，2026-12-24，Brave）。這是 Chromium 的內部格式，不是公開契約。
   - 接手：暫停原本的影片，再跳到相同進度，之後兩者無關。
-  - 選擇分頁：開啟選單時，由工作執行緒以 UI Automation 列出瀏覽器的 YouTube 與 Twitch 分頁，最多等 0.5 秒，逾時就不列出。以分頁的類別名稱（`Tab`、`EdgeTab`、`BraveTab`）排除網頁內的分頁元件。Brave 的 5 個分頁都有名稱與不同的 runtime ID，但沒有任何屬性包含網址，列出約需 40 ms `[實測]`（E1，2026-12-28）。類別名稱不是公開契約；Chrome 的 `Tab` `[未驗證]`。
+  - 選擇分頁：開啟選擇影片視窗時，由工作執行緒以 UI Automation 列出瀏覽器的 YouTube 與 Twitch 分頁，完成後通知 UI thread 更新清單。以分頁的類別名稱（`Tab`、`EdgeTab`、`BraveTab`）排除網頁內的分頁元件。Brave 的 5 個分頁都有名稱與不同的 runtime ID，但沒有任何屬性包含網址，列出約需 40 ms `[實測]`（E1，2026-12-28）。類別名稱不是公開契約；Chrome 的 `Tab` `[未驗證]`。
   - 固定分頁：以 runtime ID 記住選擇的分頁。背景分頁沒有網址，因此選擇時會切換到該分頁一次。之後比對標題的變化：
     - 分頁換了影片且在前面：讀取新網址並換過去。
     - 分頁在背景換了影片：BarLens 的視窗也跳到相同標題時沿用，否則等分頁回到前面。
@@ -275,7 +276,7 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
   - Twitch 的差異 `[實測]`（E1，2026-12-29，Brave 與 Edge，未登入）：
     - 直播的分頁標題是頻道名稱，媒體標題是實況標題，因此改用媒體資訊的演出者比對。演出者是「顯示名稱 (帳號)」，兩者相同時只有名稱。錄影和 YouTube 一樣以標題比對。這不是公開契約。
     - 瀏覽目錄等其他頁面時，直播會縮到角落繼續播放，因此 BarLens 維持原本的頻道。
-    - 背景分頁只有標題，無法和目錄頁區分，所以選單也會列出這類分頁，選擇後才顯示沒有影片。
+    - 背景分頁只有標題，無法和目錄頁區分，所以清單也會列出這類分頁，選擇後才顯示沒有影片。
     - 跟隨中的分頁換到沒有開台的頻道時不結束，等待下一個頻道；一開始就選擇這種頻道則顯示錯誤。
     - BarLens 另外播放一份直播，兩邊的延遲與廣告可能不同 `[推論]`。揪團（Raid）轉台 `[未驗證]`。
   - 直播結束後的轉址（Live Redirect）是透過自動播放進行 `[文件]` [YouTube 說明](https://support.google.com/youtube/answer/10359590)，因此兩邊可能各自轉址；實際轉址時的行為 `[未驗證]`。
@@ -304,7 +305,7 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
   - 播放狀態與進度來自 Windows 的媒體控制。廣告期間不顯示進度。
   - 網頁不透露音量，所以在使用者第一次調整之前，以 100% 假設；方向鍵在廣告期間會捲動網頁，因此廣告結束後才把網頁的音量設為 100%。網頁會記住靜音；以靜音開始的影片不會出現在媒體控制中，此時顯示為靜音，並在取消靜音前無法暫停或調整進度 `[推論]`。
   - Brave Shields 會擋掉廣告程式。登入的設定檔因此超過 45 秒停在「Loading」，對該網站關閉 Shields 後正常；隔離的設定檔則等約 30 秒後直接播正片 `[實測]`。60 秒內沒有開始播放就結束，並提示檢查 Shields。
-  - 本季新番（#57）：讀取公開首頁 `https://ani.gamer.com.tw/` 的 HTML，不登入、不帶 Cookie，約 390 KB。啟動後 10 秒內先在工作執行緒讀取一次；作品通常更新的時段（11:50–12:30、20:25–21:00、22:55–01:30，依使用者提供的時間）每 10 分鐘讀取一次；其他時間只在開啟選單且資料超過 1 小時才讀取。讀取失敗且沒有清單時，每 10 分鐘重試。一天約 25 次、10 MB。結果只留在記憶體。格式沒有文件，讀不到時選單顯示「無法取得」。`robots.txt` 沒有限制首頁，條款沒有提到讀取頁面資料 `[文件]`（2026-12-30 查證）。以 `cargo test -- --ignored reads_the_real --nocapture` 檢查格式是否仍相符。
+  - 本季新番（#57）：讀取公開首頁 `https://ani.gamer.com.tw/` 的 HTML，不登入、不帶 Cookie，約 390 KB。啟動後 10 秒內先在工作執行緒讀取一次；作品通常更新的時段（11:50–12:30、20:25–21:00、22:55–01:30，依使用者提供的時間）每 10 分鐘讀取一次；其他時間只在開啟選擇影片視窗且資料超過 1 小時才讀取。讀取失敗且沒有清單時，每 10 分鐘重試。一天約 25 次、10 MB。結果只留在記憶體。格式沒有文件，讀不到時視窗顯示「無法取得」。`robots.txt` 沒有限制首頁，條款沒有提到讀取頁面資料 `[文件]`（2026-12-30 查證）。以 `cargo test -- --ignored reads_the_real --nocapture` 檢查格式是否仍相符。
   - [服務條款](https://ani.gamer.com.tw/animeRule.php)（2024-06-03 版，2026-12-30 查證）限個人或家庭設備，須依動畫瘋提供的方式觀賞，免費方案不得規避廣告正常播放 `[文件]`。因此 BarLens 不自動按任何按鈕，也不處理廣告。這種顯示方式是否允許，條款沒有說明，只供個人使用。
 - Windows Graphics Capture 是備案。移除擷取邊框需要使用者同意，並在 package manifest 宣告 `graphicsCaptureWithoutBorder`。`[文件]` [IsBorderRequired](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired) 未封裝的 Portable EXE 因此可能無法移除邊框 `[推論]`。
 - **控制影片**（#12），以下皆為 `[實測]`（E1，build 26300.10251，2026-12-24）：
@@ -313,7 +314,6 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
   - 顯示的音量是 Windows 與網頁音量的乘積。每部影片第一次調整音量時，網頁的音量若不是 100%，會短暫取得鍵盤焦點來調高。
   - 解除網頁的靜音，以及把網頁的音量設為 100%，用 YouTube 的快速鍵（M、上）：以 UI Automation 讓播放器取得焦點，傳送按鍵，約 0.1 秒後把焦點還給原本的視窗。這段時間使用者的輸入會進到影片視窗。使用者已切換視窗時不歸還。
   - 選單開啟時調整音量，Windows 會因焦點移到瀏覽器而對選單的擁有者送出 `WM_CANCELMODE` 與 `WM_NCACTIVATE`，並關閉選單。前景屬於影片瀏覽器時，BarLens 不處理這兩個訊息，選單因此保持開啟。沒有焦點時，YouTube 不接受快速鍵 `[實測]`（E1，2026-12-29，Brave）。
-  - 選單開啟時，Windows 的選單迴圈不會把 `WM_MOUSEWHEEL` 交給 `WH_MSGFILTER`，但 `WM_INPUT` 會 `[實測]`（build 26300.10251，2026-12-30，E1）。因此選單開啟期間以 raw input 取得滾輪。
   - 前景視窗可能是瀏覽器內的網頁子視窗，因此以最上層的視窗判斷是否需要歸還焦點 `[實測]`（E1，2026-12-29，Brave）。
   - `SetForegroundWindow` 被拒絕時仍回報成功，因此要再檢查前景視窗，失敗時改用 UI Automation 的 `SetFocus`。
   - 按下網頁按鈕（例如直播的即時按鈕）同樣會搶走焦點，因此也要歸還。

@@ -17,8 +17,6 @@ use crate::control_bar::draw_text;
 use crate::layout::to_pixels;
 use crate::window::{self, client_area, extended_style, is_opaque, to_rect};
 
-/// In characters. The menu would become as wide as the longest title.
-const MAXIMUM_TITLE_LENGTH: usize = 60;
 const TEXT_HEIGHT_DIP: i32 = 14;
 const TEXT_COLOR: COLORREF = COLORREF(0x00ff_ffff);
 
@@ -96,7 +94,7 @@ fn process_of(window: HWND) -> u32 {
     process
 }
 
-/// The windows that can be previewed with their titles for the menu, front to back.
+/// The windows that can be previewed with their titles, front to back.
 pub fn sources() -> Vec<(WindowSource, String)> {
     let windows = window::all().unwrap_or_else(|error| {
         eprintln!("cannot list the windows: {error}");
@@ -128,16 +126,7 @@ fn describe(window: HWND) -> Option<(WindowSource, String)> {
         window: window.0 as isize,
         process,
     };
-    Some((source, short_title(&title)))
-}
-
-/// The title for the menu.
-pub fn short_title(title: &str) -> String {
-    let mut text: String = title.chars().take(MAXIMUM_TITLE_LENGTH).collect();
-    if text.len() < title.len() {
-        text.push('…');
-    }
-    text
+    Some((source, title))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -202,14 +191,6 @@ fn notice_text(status: SourceStatus) -> Option<(PCWSTR, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn shortens_long_titles() {
-        assert_eq!(short_title("R&D"), "R&D");
-        let long = "視".repeat(MAXIMUM_TITLE_LENGTH + 1);
-        assert_eq!(short_title(&long).chars().count(), MAXIMUM_TITLE_LENGTH + 1);
-        assert!(short_title(&long).ends_with('…'));
-    }
 
     #[test]
     fn a_missing_window_is_closed() {

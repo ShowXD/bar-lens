@@ -22,6 +22,7 @@ mod layout;
 mod media;
 mod menu;
 mod overlay;
+mod picker;
 mod placement;
 mod platform;
 mod player;
