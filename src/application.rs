@@ -53,6 +53,8 @@ const TABS_LISTED: u32 = WM_APP + 9;
 const INSTRUMENT_SETTING: &str = "Instrument";
 /// In percent.
 const VOLUME_STEP: i8 = 10;
+/// For one notch of the wheel.
+const WHEEL_VOLUME_STEP: isize = 5;
 
 const RETRY_TIMER: usize = 1;
 const RETRY_DELAY_MILLISECONDS: u32 = 1000;
@@ -179,6 +181,13 @@ impl Application {
     }
 
     fn follow_pointer(&mut self) {
+        if self
+            .overlay
+            .as_mut()
+            .is_some_and(OverlayHost::follow_pointer)
+        {
+            self.refresh_overlay();
+        }
         let is_hovered = self.host.as_ref().is_some_and(EmbeddedHost::is_hovered);
         // Then only the window below the pointer hears of the wheel.
         let is_blocked = is_hovered && platform::is_raw_input_blocked();
@@ -430,7 +439,7 @@ impl Application {
             Some(Control::Progress(progress)) => self.control_video(VideoCommand::Seek(progress)),
             Some(Control::Prompt(prompt)) => self.control_video(VideoCommand::Answer(prompt)),
             Some(Control::Close) => self.close_video(),
-            None => self.refresh_overlay(),
+            Some(Control::Expand) | None => self.refresh_overlay(),
         }
     }
 
@@ -457,7 +466,19 @@ impl Application {
             // Kept at once, so that the next change does not have to wait for the browser.
             *volume = volume.saturating_add_signed(difference).min(100);
             let command = VideoCommand::SetVolume(*volume);
+            if let Some(overlay) = &mut self.overlay {
+                overlay.set_controls(*controls);
+            }
             self.control_video(command);
+            self.refresh_overlay();
+        }
+    }
+
+    /// Turning the wheel away from the user makes the video louder.
+    fn turn_wheel_on_video(&mut self, amount: i32) {
+        let steps = -self.wheel.turn(amount) * WHEEL_VOLUME_STEP;
+        if steps != 0 {
+            self.change_volume(steps.clamp(-100, 100) as i8);
         }
     }
 
@@ -809,6 +830,9 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
             }
             WM_MOUSEWHEEL if application.is_widget(message.hwnd) => {
                 application.turn_wheel(i32::from((message.wParam.0 >> 16) as i16));
+            }
+            WM_MOUSEWHEEL if application.is_overlay(message.hwnd) => {
+                application.turn_wheel_on_video(i32::from((message.wParam.0 >> 16) as i16));
             }
             VIDEO_CHANGED if message.hwnd == controller.0 => application.update_video(),
             VIDEO_CLICKED | CLOSE_VIDEO | WM_TIMER if application.is_overlay(message.hwnd) => {

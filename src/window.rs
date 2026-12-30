@@ -1,14 +1,14 @@
 //! Creates the windows of BarLens and tells about any window. Never waits for the program that owns
 //! a window.
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetClientRect,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, IsWindow, IsWindowVisible, RegisterClassW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WS_EX_TRANSPARENT,
+    GetCursorPos, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, IsWindow, IsWindowVisible,
+    RegisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WS_EX_TRANSPARENT, WindowFromPoint,
 };
 use windows::core::{BOOL, Error, PCWSTR, Result, w};
 
@@ -140,6 +140,13 @@ pub fn window_rect(window: HWND) -> Result<RECT> {
     // SAFETY: `rect` is a valid output pointer.
     unsafe { GetWindowRect(window, &mut rect) }?;
     Ok(rect)
+}
+
+/// Whether the mouse points at `window` and nothing covers it there.
+pub fn is_below_pointer(window: HWND) -> bool {
+    let mut pointer = POINT::default();
+    // SAFETY: `pointer` is a valid output pointer.
+    unsafe { GetCursorPos(&mut pointer).is_ok() && WindowFromPoint(pointer) == window }
 }
 
 /// Excludes windows nobody sees: hidden ones, cloaked ones of suspended apps or other desktops,

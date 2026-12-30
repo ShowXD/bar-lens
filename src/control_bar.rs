@@ -1,4 +1,4 @@
-//! The buttons below the video.
+//! The buttons below the expanded video, and on the small one while the pointer is above it.
 
 use std::cell::Cell;
 
@@ -35,6 +35,7 @@ const PAUSE: &str = "\u{E769}";
 const SOUND: &str = "\u{E767}";
 const MUTED: &str = "\u{E74F}";
 const CLOSE: &str = "\u{E8BB}";
+const EXPAND: &str = "\u{E740}";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
@@ -44,15 +45,25 @@ pub enum Control {
     /// In thousandths of the video.
     Progress(u16),
     Prompt(Prompt),
+    Expand,
     Close,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Bar {
     controls: Option<VideoControls>,
-    /// Only the prompt is there otherwise.
-    is_expanded: bool,
+    style: Style,
     dpi: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Style {
+    /// Nothing but the prompt.
+    Prompt,
+    /// The buttons cover the small picture.
+    Small,
+    /// The bar is below the picture.
+    Expanded,
 }
 
 thread_local! {
@@ -61,10 +72,10 @@ thread_local! {
 }
 
 /// Shows the bar with these values in `window`.
-pub fn show(window: HWND, controls: Option<VideoControls>, is_expanded: bool, dpi: u32) {
+pub fn show(window: HWND, controls: Option<VideoControls>, style: Style, dpi: u32) {
     let bar = Some(Bar {
         controls,
-        is_expanded,
+        style,
         dpi,
     });
     if BAR.replace(bar) != bar {
@@ -149,6 +160,32 @@ impl Layout {
     }
 }
 
+/// The buttons on the small picture, which all have the same size.
+fn small_buttons(client: RECT, controls: Option<VideoControls>) -> Vec<(Control, Rect)> {
+    let mut buttons = vec![Control::Playing, Control::Mute, Control::Expand];
+    if controls.is_some_and(|controls| !controls.has_sound) {
+        buttons.remove(1);
+    }
+    let count = buttons.len() as i32;
+    let area = |index: i32| Rect {
+        left: client.right * index / count,
+        top: 0,
+        right: client.right * (index + 1) / count,
+        bottom: client.bottom,
+    };
+    (0..)
+        .zip(buttons)
+        .map(|(index, button)| (button, area(index)))
+        .collect()
+}
+
+pub fn small_control_at(client: RECT, controls: Option<VideoControls>, x: i32) -> Option<Control> {
+    small_buttons(client, controls)
+        .into_iter()
+        .find(|(_, area)| (area.left..area.right).contains(&x))
+        .map(|(control, _)| control)
+}
+
 /// Where `x` is on the slider, from 0 to `maximum`.
 fn share(slider: &Rect, x: i32, maximum: i32) -> i32 {
     (x - slider.left) * maximum / (slider.width() - 1).max(1)
@@ -164,7 +201,8 @@ pub fn control_at(
     Layout::new(client.right, client.bottom, controls, dpi).control_at(x, y)
 }
 
-/// Answers WM_PAINT. The thumbnail covers everything above the bar.
+/// Answers WM_PAINT. The thumbnail covers everything above the bar, and lets the buttons on the
+/// small picture show through.
 pub fn paint(window: HWND) {
     let mut paint = PAINTSTRUCT::default();
     // SAFETY: Called for WM_PAINT on the window's thread; `paint` outlives the pair of calls.
@@ -181,7 +219,7 @@ pub fn paint(window: HWND) {
 
 fn draw(canvas: HDC, window: HWND, bar: Bar) -> Result<()> {
     let client = client_area(window)?;
-    let bar_top = if bar.is_expanded {
+    let bar_top = if bar.style == Style::Expanded {
         client.bottom - to_pixels(HEIGHT_DIP, bar.dpi)
     } else {
         client.bottom
@@ -198,7 +236,37 @@ fn draw(canvas: HDC, window: HWND, bar: Bar) -> Result<()> {
         let font = w!("Microsoft JhengHei UI");
         draw_text(canvas, area, font, height, BACKGROUND, prompt.text());
     }
-    if !bar.is_expanded {
+    let font = w!("Segoe Fluent Icons");
+    let height = to_pixels(GLYPH_HEIGHT_DIP, bar.dpi);
+    if bar.style == Style::Small {
+        let whole = Rect {
+            left: 0,
+            top: 0,
+            right: client.right,
+            bottom: client.bottom,
+        };
+        fill(canvas, whole, COLORREF(0));
+        for (control, area) in small_buttons(client, bar.controls) {
+            let is_playing = bar.controls.is_some_and(|controls| controls.is_playing);
+            let is_silent = bar.controls.and_then(|controls| controls.volume) == Some(0);
+            let glyph = match control {
+                Control::Playing if is_playing => PAUSE,
+                Control::Playing => PLAY,
+                Control::Mute if is_silent => MUTED,
+                Control::Mute => SOUND,
+                _ => EXPAND,
+            };
+            draw_text(canvas, area, font, height, ENABLED, glyph);
+        }
+        if let Some(volume) = bar.controls.and_then(|controls| controls.volume) {
+            let top = client.bottom - to_pixels(SLIDER_HEIGHT_DIP, bar.dpi);
+            let track = Rect { top, ..whole };
+            fill(canvas, track, DISABLED);
+            let right = client.right * i32::from(volume) / 100;
+            fill(canvas, Rect { right, ..track }, PROGRESS);
+        }
+    }
+    if bar.style != Style::Expanded {
         return Ok(());
     }
     let layout = Layout::new(client.right, client.bottom, bar.controls, bar.dpi);
@@ -248,8 +316,6 @@ fn draw(canvas: HDC, window: HWND, bar: Bar) -> Result<()> {
         )
     });
     let close = (CLOSE, layout.close, true);
-    let font = w!("Segoe Fluent Icons");
-    let height = to_pixels(GLYPH_HEIGHT_DIP, bar.dpi);
     for (glyph, area, is_enabled) in [Some(playing), mute, Some(close)].into_iter().flatten() {
         draw_text(canvas, area, font, height, color(is_enabled), glyph);
     }
@@ -340,6 +406,29 @@ mod tests {
         assert_eq!(at(true, Some(0), 167, 290), Some(Control::Volume(100)));
         assert_eq!(at(true, Some(0), 184, 290), Some(Control::Progress(0)));
         assert_eq!(at(true, Some(0), 419, 290), Some(Control::Progress(1000)));
+    }
+
+    #[test]
+    fn finds_the_buttons_on_the_small_picture() {
+        let client = RECT {
+            left: 0,
+            top: 0,
+            right: 85,
+            bottom: 48,
+        };
+        let controls = |has_sound| VideoControls {
+            is_playing: true,
+            has_sound,
+            volume: None,
+            progress: None,
+            prompt: None,
+        };
+        let at = |has_sound, x| small_control_at(client, Some(controls(has_sound)), x);
+        assert_eq!(at(true, 0), Some(Control::Playing));
+        assert_eq!(at(true, 42), Some(Control::Mute));
+        assert_eq!(at(true, 84), Some(Control::Expand));
+        assert_eq!(at(false, 41), Some(Control::Playing));
+        assert_eq!(at(false, 42), Some(Control::Expand));
     }
 
     #[test]
