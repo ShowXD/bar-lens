@@ -123,13 +123,11 @@ fn read() -> Result<Vec<Episode>> {
     Ok(episodes)
 }
 
-/// The page lists the days from the newest to the oldest. Within a day, the episodes are sorted by
-/// their views here.
+/// Sorted by the views per episode and then by the number of the episode.
 fn parse(page: &str) -> Vec<Episode> {
     let Some((_, list)) = page.split_once("id='blockVideoInSeason'") else {
         return Vec::new();
     };
-    let mut days: Vec<&str> = Vec::new();
     let mut episodes: Vec<_> = list
         .split("<div class='newanime-date-area")
         .skip(1)
@@ -142,11 +140,10 @@ fn parse(page: &str) -> Vec<Episode> {
             let views = text_after(card, "class='anime-watch-number'")?;
             let day = between(card, "class='anime-date-info ", "</span>")?;
             let day = day.rsplit("</svg>").next()?.split('(').next()?.trim();
-            if !days.contains(&day) {
-                days.push(day);
-            }
             let text = format!("{day} {}　{number}・{views}", short_title(&name));
-            let order = (days.len(), Reverse(view_count(&views)));
+            let number = episode_number(&number);
+            let average = view_count(&views) as f64 / episodes_this_season(number, day);
+            let order = Reverse((average as u64, (number * 10.0) as u64));
             Some((order, Episode { link, text }))
         })
         .collect();
@@ -189,6 +186,30 @@ fn decode(text: &str) -> String {
     })
 }
 
+/// Reads texts like `第12集` and `第23.5集`. Others, like films, count as 1.
+fn episode_number(text: &str) -> f64 {
+    let number = text.trim_matches(|character: char| !character.is_ascii_digit());
+    number.parse().map_or(1.0, |number: f64| number.max(1.0))
+}
+
+/// How many episodes the views belong to. Some series go on counting from earlier seasons, which
+/// had 12 episodes or a few more. Of the numbers this leaves, takes the one that fits best to one
+/// episode per week since the season began. `day` is like `12/27`.
+fn episodes_this_season(number: f64, day: &str) -> f64 {
+    if number <= 13.0 {
+        return number;
+    }
+    let (month, day) = day.split_once('/').unwrap_or_default();
+    let [month, day] = [month, day].map(|part| part.parse().unwrap_or(1.0_f64));
+    let weeks = (((month - 1.0) % 3.0) * 30.0 + day) / 7.0 + 1.0;
+    let distance = |episodes: &f64| (episodes - weeks).abs();
+    (0..)
+        .map(|season| number - 12.0 * f64::from(season))
+        .take_while(|episodes| *episodes >= 1.0)
+        .min_by(|first, second| distance(first).total_cmp(&distance(second)))
+        .unwrap_or(number)
+}
+
 /// Reads numbers like `9481` and `254.7萬`. Others count as 0.
 fn view_count(text: &str) -> u64 {
     let (number, unit) = match text.strip_suffix('萬') {
@@ -219,24 +240,28 @@ mod tests {
     }
 
     #[test]
-    fn sorts_by_day_and_views() {
+    fn sorts_by_views_per_episode() {
         let episodes = parse(&page(&[
             card("1", "甲", "9481", "01/02"),
             card("2", "乙 &amp; &#039;丙&#039;", "1.5萬", "01/02"),
             card("3", "丁", "300萬", "12/31"),
+            card("4", "戊", "100萬", "12/31").replace("第2集", "第24集"),
+            card("5", "己", "1.5萬", "12/31").replace("第2集", "第1集"),
         ]));
         let texts: Vec<_> = episodes.iter().map(|episode| &*episode.text).collect();
         assert_eq!(
             texts,
             [
+                "12/31 丁　第2集・300萬",
+                "12/31 戊　第24集・100萬",
+                "12/31 己　第1集・1.5萬",
                 "01/02 乙 & '丙'　第2集・1.5萬",
                 "01/02 甲　第2集・9481",
-                "12/31 丁　第2集・300萬",
             ]
         );
         assert_eq!(
             episodes[0].link,
-            "https://ani.gamer.com.tw/animeVideo.php?sn=2"
+            "https://ani.gamer.com.tw/animeVideo.php?sn=3"
         );
     }
 
@@ -265,6 +290,23 @@ mod tests {
         }
         for (hour, minute) in [(1, 30), (11, 49), (12, 30), (21, 0), (22, 54)] {
             assert!(!is_release_time(hour, minute), "{hour}:{minute}");
+        }
+    }
+
+    #[test]
+    fn leaves_out_the_episodes_of_earlier_seasons() {
+        for (number, day, expected) in [
+            ("第3集", "12/27", 3.0),
+            ("第13集", "01/03", 13.0),
+            ("第24集", "12/27", 12.0),
+            ("第25集", "12/27", 13.0),
+            ("第25集", "01/03", 1.0),
+            ("第183集", "12/26", 15.0),
+            ("第23.5集", "12/26", 11.5),
+            ("電影", "12/26", 1.0),
+        ] {
+            let episodes = episodes_this_season(episode_number(number), day);
+            assert_eq!(episodes, expected, "{number} {day}");
         }
     }
 

@@ -10,13 +10,13 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CheckMenuItem, CreatePopupMenu, DestroyMenu, FindWindowExW,
     GetCursorPos, GetForegroundWindow, GetMenuItemCount, GetMenuItemID, GetMenuState,
-    GetWindowThreadProcessId, HHOOK, HMENU, MENU_ITEM_STATE, MENUINFO, MENUITEMINFOW,
-    MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MF_HILITE, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MFS_DISABLED, MFS_ENABLED, MIIM_BITMAP, MIIM_ID, MIIM_STATE, MIIM_STRING,
-    MIM_STYLE, MNS_CHECKORBMP, MSG, MSGF_MENU, MenuItemFromPoint, SM_CXSMICON, SetForegroundWindow,
-    SetMenuInfo, SetMenuItemInfoW, SetWindowsHookExW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, UnhookWindowsHookEx, WH_MSGFILTER, WM_APP, WM_INPUT, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    GetWindowThreadProcessId, HHOOK, HMENU, MENUINFO, MENUITEMINFOW, MF_BYPOSITION, MF_CHECKED,
+    MF_GRAYED, MF_HILITE, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MIIM_BITMAP, MIIM_ID,
+    MIIM_STRING, MIM_STYLE, MNS_CHECKORBMP, MSG, MSGF_MENU, MenuItemFromPoint, SM_CXSMICON,
+    SetForegroundWindow, SetMenuInfo, SetMenuItemInfoW, SetWindowsHookExW, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, UnhookWindowsHookEx, WH_MSGFILTER, WM_APP,
+    WM_INPUT, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDBLCLK,
+    WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, Result, w};
 
@@ -242,31 +242,20 @@ struct EpisodePages<'a> {
 
 impl<'a> EpisodePages<'a> {
     fn new(menu: &Menu, episodes: &'a [MenuItem]) -> Result<Self> {
-        let first_page = &episodes[..episodes.len().min(EPISODES_PER_PAGE)];
-        MenuBuilder::choices(menu, first_page, FIRST_EPISODE, usize::MAX)?;
-        let pages = Self {
+        let mut first_page = episodes[..episodes.len().min(EPISODES_PER_PAGE)].to_vec();
+        // Windows does not resize an open menu, so it has to be wide enough for every page.
+        let widths = episodes.iter().map(|(text, _)| text_width(text));
+        if let (Some(widest), Some((text, _))) = (widths.max(), first_page.first_mut()) {
+            let missing = widest - text_width(text);
+            text.push_str(&"\u{3000}".repeat(missing.div_ceil(2)));
+        }
+        MenuBuilder::choices(menu, &first_page, FIRST_EPISODE, usize::MAX)?;
+        Ok(Self {
             menu: menu.0,
             episodes,
             page: 0,
             wheel: Wheel::default(),
-        };
-        if pages.count() > 1 {
-            MenuBuilder::separator(menu)?;
-            MenuBuilder::note(menu, &pages.label())?;
-        }
-        Ok(pages)
-    }
-
-    fn count(&self) -> usize {
-        self.episodes.len().div_ceil(EPISODES_PER_PAGE)
-    }
-
-    /// As wide as the widest episode, because Windows does not resize an open menu.
-    fn label(&self) -> String {
-        let label = format!("第 {}／{} 頁（滾輪換頁）", self.page + 1, self.count());
-        let widths = self.episodes.iter().map(|(text, _)| text_width(text));
-        let missing = widths.max().unwrap_or(0).saturating_sub(text_width(&label));
-        label + &"\u{3000}".repeat(missing.div_ceil(2))
+        })
     }
 
     /// Turns the page if `message` asks for it. Returns whether the menu must not see it.
@@ -289,7 +278,8 @@ impl<'a> EpisodePages<'a> {
             _ => return false,
         };
         let page = self.page.saturating_add_signed(steps);
-        self.show(page.min(self.count().saturating_sub(1)));
+        let last = self.episodes.len().div_ceil(EPISODES_PER_PAGE).max(1) - 1;
+        self.show(page.min(last));
         // Windows cleans up after its input when it gets the message.
         message.message != WM_INPUT
     }
@@ -299,17 +289,13 @@ impl<'a> EpisodePages<'a> {
             return;
         }
         self.page = page;
-        let first = page * EPISODES_PER_PAGE;
-        for row in 0..EPISODES_PER_PAGE {
-            let (text, state) = match self.episodes.get(first + row) {
-                Some((text, _)) => (literal(text), MFS_ENABLED),
-                None => (String::new(), MFS_DISABLED),
-            };
-            set_item(self.menu, row, FIRST_EPISODE + first + row, &text, state);
+        // The last page repeats some of the one before instead of leaving a gap.
+        let last = self.episodes.len().saturating_sub(EPISODES_PER_PAGE);
+        let first = last.min(page * EPISODES_PER_PAGE);
+        let episodes = self.episodes[first..].iter().take(EPISODES_PER_PAGE);
+        for (row, (text, _)) in episodes.enumerate() {
+            set_item(self.menu, row, FIRST_EPISODE + first + row, &literal(text));
         }
-        // Below the line.
-        let row = EPISODES_PER_PAGE + 1;
-        set_item(self.menu, row, 0, &self.label(), MFS_DISABLED);
         repaint_menus();
     }
 }
@@ -321,12 +307,11 @@ fn text_width(text: &str) -> usize {
         .sum()
 }
 
-fn set_item(menu: HMENU, row: usize, identifier: usize, text: &str, state: MENU_ITEM_STATE) {
+fn set_item(menu: HMENU, row: usize, identifier: usize, text: &str) {
     let mut text: Vec<u16> = text.encode_utf16().chain([0]).collect();
     let info = MENUITEMINFOW {
         cbSize: size_of::<MENUITEMINFOW>() as u32,
-        fMask: MIIM_STRING | MIIM_ID | MIIM_STATE,
-        fState: state,
+        fMask: MIIM_STRING | MIIM_ID,
         wID: identifier as u32,
         dwTypeData: PWSTR(text.as_mut_ptr()),
         ..Default::default()
@@ -749,14 +734,13 @@ mod tests {
         let mut pages = EpisodePages::new(&menu, &episodes).unwrap();
         // SAFETY: The menu exists.
         let identifier = |row| unsafe { GetMenuItemID(menu.0, row) } as usize;
-        let is_empty = |row| unsafe { GetMenuState(menu.0, row, MF_BYPOSITION) } & MF_GRAYED.0 != 0;
         assert_eq!(identifier(9), FIRST_EPISODE + 9);
-        assert!(is_empty(11));
+        pages.show(1);
+        assert_eq!(identifier(0), FIRST_EPISODE + 10);
         pages.show(2);
-        assert_eq!(identifier(2), FIRST_EPISODE + 22);
-        assert!(!is_empty(2) && is_empty(3) && is_empty(11));
+        assert_eq!(identifier(0), FIRST_EPISODE + 13);
+        assert_eq!(identifier(9), FIRST_EPISODE + 22);
         pages.show(0);
         assert_eq!(identifier(0), FIRST_EPISODE);
-        assert!(!is_empty(3));
     }
 }
