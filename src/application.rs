@@ -26,6 +26,7 @@ use crate::platform::{self, post, start_timer};
 use crate::preview::{self, SourceStatus, WindowSource};
 use crate::quotes::{self, Instrument, MarketProviderStatus};
 use crate::render::Renderer;
+use crate::season::Season;
 use crate::sessions::{Calendar, Day};
 use crate::tabs::{self, TabId};
 use crate::taskbar::{self, TaskbarMonitor, Taskbars};
@@ -88,6 +89,7 @@ struct Application {
     followed: Option<TabId>,
     /// Where the tabs for the requested menu arrive.
     tabs: Option<Receiver<Vec<(TabId, String)>>>,
+    season: Season,
     /// `None` until the video plays.
     controls: Option<VideoControls>,
 }
@@ -475,7 +477,7 @@ impl Application {
             MenuChoice::Instrument(index) => self.show_instrument(&instruments[index]),
             MenuChoice::Command(command) => self.follow_command(command),
             // `open_menu` owns these lists.
-            MenuChoice::Tab(_) | MenuChoice::Window(_) => {}
+            MenuChoice::Tab(_) | MenuChoice::Episode(_) | MenuChoice::Window(_) => {}
         }
     }
 
@@ -516,6 +518,7 @@ impl Application {
 
     /// Opens the menu once the tabs of the browsers are known. Asking for them can block.
     fn request_menu(&mut self) {
+        self.season.request();
         let (sender, tabs) = channel();
         self.tabs = Some(tabs);
         let controller = self.controller.0 as isize;
@@ -579,6 +582,7 @@ impl Application {
         // The list may change while the menu is open.
         let instruments = self.fugle.instruments();
         let shown = self.shown_instrument();
+        let episodes = self.season.episodes().map(<[_]>::to_vec);
         let submenus = Submenus {
             video_places,
             chart_places,
@@ -591,6 +595,10 @@ impl Application {
                     )
                 })
                 .collect(),
+            season: episodes.as_ref().map_err(|reason| *reason).map(|episodes| {
+                let texts = episodes.iter().map(|episode| episode.text.clone());
+                texts.map(|text| (text, false)).collect()
+            }),
             windows,
             instruments: instruments
                 .iter()
@@ -620,6 +628,11 @@ impl Application {
                 let tab = tabs.swap_remove(index).0;
                 if self.followed.as_ref() != Some(&tab) {
                     self.play_video(VideoChoice::Follow(tab));
+                }
+            }
+            Some(MenuChoice::Episode(index)) => {
+                if let Ok(mut episodes) = episodes {
+                    self.play_video(VideoChoice::Link(episodes.swap_remove(index).link));
                 }
             }
             Some(MenuChoice::Window(index)) => self.preview_window(sources.swap_remove(index).0),
@@ -731,6 +744,7 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
         video_area: None,
         followed: None,
         tabs: None,
+        season: Season::default(),
         controls: None,
     };
     application.remeasure();
