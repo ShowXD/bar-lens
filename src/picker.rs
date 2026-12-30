@@ -5,8 +5,9 @@ use std::cell::RefCell;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, EndPaint, GetMonitorInfoW, HDC,
-    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PAINTSTRUCT,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DT_CENTER, DT_END_ELLIPSIS,
+    DT_LEFT, DT_RIGHT, DeleteDC, DeleteObject, EndPaint, GetMonitorInfoW, HDC, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PAINTSTRUCT, SRCCOPY, SelectObject,
 };
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -491,15 +492,29 @@ fn repaint(window: HWND) {
     let _ = unsafe { InvalidateRect(Some(window), None, false) };
 }
 
+/// Draws in memory first, because the user would see a window that is only half drawn.
 fn paint(window: HWND) {
     let mut paint = PAINTSTRUCT::default();
-    // SAFETY: Called for WM_PAINT on the window's thread; `paint` outlives the pair of calls.
+    // SAFETY: Called for WM_PAINT on the window's thread; `paint` outlives the pair of calls. The
+    // bitmap is deselected before both it and its canvas are deleted once.
     unsafe {
         let canvas = BeginPaint(window, &mut paint);
         match client_area(window) {
             Ok(client) => VIEW.with_borrow(|view| {
                 if let Some(view) = view {
-                    view.draw(canvas, to_rect(client), GetDpiForWindow(window));
+                    let (width, height) = (client.right, client.bottom);
+                    let memory = CreateCompatibleDC(Some(canvas));
+                    let bitmap = CreateCompatibleBitmap(canvas, width, height);
+                    let previous = SelectObject(memory, bitmap.into());
+                    view.draw(memory, to_rect(client), GetDpiForWindow(window));
+                    if let Err(error) =
+                        BitBlt(canvas, 0, 0, width, height, Some(memory), 0, 0, SRCCOPY)
+                    {
+                        eprintln!("cannot show the choices: {error}");
+                    }
+                    SelectObject(memory, previous);
+                    let _ = DeleteObject(bitmap.into());
+                    let _ = DeleteDC(memory);
                 }
             }),
             Err(error) => eprintln!("cannot draw the choices: {error}"),
