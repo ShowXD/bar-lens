@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
@@ -23,20 +25,28 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 use windows::core::{PCWSTR, Result, w};
 
-use crate::chart::{Card, Icon, Point, Trend};
+use crate::chart::{Card, Icon, Point, Trend, free_place};
 
 const TEXT_FONT: PCWSTR = w!("Segoe UI Variable");
 const ICON_FONT: PCWSTR = w!("Segoe Fluent Icons");
 const STALE_OPACITY: f32 = 0.45;
-/// Keeps the chart readable on top of the texts.
-const TEXT_OPACITY: f32 = 0.6;
+/// Keeps the texts readable on top of the chart.
+const LINE_OPACITY: f32 = 0.8;
+const HOVERED_LINE_OPACITY: f32 = 0.5;
+const OUTLINE_OPACITY: f32 = 0.5;
 const TEXT_LINE_HEIGHT: f32 = 15.0;
+const NAME_SIZE: f32 = 11.0;
+const PRICE_SIZE: f32 = 13.0;
+/// For the date of a holiday and the like.
+const NOTE_SIZE: f32 = 8.0;
 
 /// As 0xRRGGBB.
 struct Colors {
     up: u32,
     down: u32,
     neutral: u32,
+    /// Close to the taskbar, around the texts.
+    outline: u32,
 }
 
 /// Taiwan shows rising prices in red and falling ones in green.
@@ -44,11 +54,13 @@ const DARK: Colors = Colors {
     up: 0xff6b6b,
     down: 0x4cc38a,
     neutral: 0xffffff,
+    outline: 0x101010,
 };
 const LIGHT: Colors = Colors {
     up: 0xc42b1c,
     down: 0x0f7b0f,
     neutral: 0x1a1a1a,
+    outline: 0xf0f0f0,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +75,18 @@ pub struct Appearance {
 pub struct Renderer {
     direct2d: ID2D1Factory,
     direct_write: IDWriteFactory,
+    /// Where the texts were last. There is only one widget.
+    text_place: Cell<Option<Point>>,
+}
+
+/// A generous estimate, which is enough to keep the text off the chart.
+fn text_width(text: &str, size: f32) -> f32 {
+    let widths = text.chars().map(|character| match character {
+        '.' | ',' | ' ' => 0.3,
+        _ if character.is_ascii() => 0.6,
+        _ => 1.0,
+    });
+    widths.sum::<f32>() * size
 }
 
 /// Rows go from top to bottom.
@@ -127,6 +151,7 @@ impl Renderer {
             Ok(Self {
                 direct2d: D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?,
                 direct_write: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
+                text_place: Cell::new(None),
             })
         }
     }
@@ -227,7 +252,12 @@ impl Renderer {
             Trend::Down => colors.down,
             Trend::Neutral => colors.neutral,
         };
-        let trend_brush = |trend| brush(color_of(trend), opacity);
+        let line_opacity = if appearance.is_hovered {
+            HOVERED_LINE_OPACITY
+        } else {
+            LINE_OPACITY
+        };
+        let trend_brush = |trend| brush(color_of(trend), line_opacity * opacity);
         let (up, down, flat) = (
             trend_brush(Trend::Up)?,
             trend_brush(Trend::Down)?,
@@ -238,42 +268,6 @@ impl Renderer {
             Trend::Down => &down,
             Trend::Neutral => &flat,
         };
-
-        // The chart is drawn on top of the texts.
-        let (second, size) = match (&card.price, &card.change) {
-            (None, _) => ("—".into(), 13.0),
-            (Some(price), None) => (price.clone(), 13.0),
-            (Some(_), Some(change)) if !appearance.is_hovered => (change.clone(), 13.0),
-            // Smaller, because both have to fit into the narrowest widget.
-            (Some(price), Some(change)) => (format!("{price} {change}"), 10.0),
-        };
-        let text_opacity = if appearance.is_hovered {
-            1.0
-        } else {
-            TEXT_OPACITY
-        };
-        let middle = height / 2.0;
-        for (text, size, color, top) in [
-            (&card.name, 11.0, colors.neutral, middle - TEXT_LINE_HEIGHT),
-            (&second, size, color_of(card.trend), middle),
-        ] {
-            let area = D2D_RECT_F {
-                left: 0.0,
-                top,
-                right: width,
-                bottom: top + TEXT_LINE_HEIGHT,
-            };
-            let brush = brush(color, text_opacity * opacity)?;
-            self.draw_text(
-                target,
-                text,
-                TEXT_FONT,
-                size,
-                area,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                &brush,
-            )?;
-        }
 
         let chart = D2D_RECT_F {
             left: 2.0,
@@ -323,7 +317,7 @@ impl Renderer {
                 target,
                 note,
                 TEXT_FONT,
-                8.0,
+                NOTE_SIZE,
                 area,
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
                 &neutral,
@@ -359,6 +353,63 @@ impl Renderer {
                     None,
                 );
             }
+        }
+
+        let (first, second) = card.texts(appearance.is_hovered);
+        let outline = brush(colors.outline, OUTLINE_OPACITY * opacity)?;
+        // The same place for both, so that the texts stay where they are under the pointer.
+        let block = [card.texts(false), card.texts(true)]
+            .into_iter()
+            .flat_map(|(first, second)| [(first, NAME_SIZE), (second, PRICE_SIZE)])
+            .map(|(text, size)| text_width(text, size))
+            .fold(0.0, f32::max)
+            .min(chart.right - chart.left);
+        let share = |x: f32, y: f32| Point {
+            x: f64::from((x - chart.left) / (chart.right - chart.left)),
+            y: f64::from((y - chart.top) / (chart.bottom - chart.top)),
+        };
+        let mut taken = Vec::new();
+        let banner_width = chart.right - banner.right + if card.is_mock { 25.0 } else { 0.0 };
+        if banner_width > 0.0 {
+            let left = chart.right - banner_width;
+            taken.push((share(left, 0.0), share(width, banner.bottom)));
+        }
+        if let Some(note) = &card.note {
+            let left = chart.right - text_width(note, NOTE_SIZE);
+            taken.push((share(left, height - 12.0), share(width, height)));
+        }
+        let size = (
+            f64::from(block / (chart.right - chart.left)),
+            f64::from(2.0 * TEXT_LINE_HEIGHT / (chart.bottom - chart.top)),
+        );
+        let position = free_place(&card.lines, &taken, size, self.text_place.get());
+        self.text_place.set(Some(position));
+        let position = place(position);
+        for (text, size, color, top) in [
+            (first, NAME_SIZE, colors.neutral, position.y),
+            (
+                second,
+                PRICE_SIZE,
+                color_of(card.trend),
+                position.y + TEXT_LINE_HEIGHT,
+            ),
+        ] {
+            let draw = |x: f32, y: f32, brush| {
+                let area = D2D_RECT_F {
+                    left: position.x + x,
+                    top: top + y,
+                    right: position.x + block + x,
+                    bottom: top + TEXT_LINE_HEIGHT + y,
+                };
+                let alignment = DWRITE_TEXT_ALIGNMENT_CENTER;
+                self.draw_text(target, text, TEXT_FONT, size, area, alignment, brush)
+            };
+            for x in [-1.0, 0.0, 1.0] {
+                for y in [-1.0, 0.0, 1.0] {
+                    draw(x, y, &outline)?;
+                }
+            }
+            draw(0.0, 0.0, &brush(color, opacity)?)?;
         }
         Ok(())
     }
@@ -446,7 +497,8 @@ mod tests {
             trend,
         };
         let open = Card {
-            name: "加權指數".into(),
+            name: "台積電".into(),
+            code: "2330".into(),
             price: Some("10,084.00".into()),
             change: Some("▲ 0.84%".into()),
             trend: Trend::Up,
@@ -527,8 +579,10 @@ mod tests {
                         .iter()
                         .any(|pixel| pixel[..3] == color[..3] && pixel[3] == 255)
                 };
-                let is_bright = !card.lines.is_empty() && !card.is_stale;
-                assert_eq!(has_color(colors.up), is_bright, "{row} {column}");
+                for (trend, color) in [(Trend::Up, colors.up), (Trend::Down, colors.down)] {
+                    let is_bright = card.trend == trend && !card.is_stale;
+                    assert_eq!(has_color(color), is_bright, "{row} {column}");
+                }
                 let background = if is_light { 235 } else { 32 };
                 for y in 0..cell_height {
                     for x in 0..cell_width {
