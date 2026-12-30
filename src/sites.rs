@@ -1,13 +1,14 @@
 //! What the supported video sites have in common. A video is the link that plays it from its
 //! start, or at the live edge.
 
-use crate::{twitch, youtube};
+use crate::{anigamer, twitch, youtube};
 
 /// The link to the video in `text`, which the user copied.
 pub fn copied_link(text: &str) -> Option<String> {
     youtube::link(text)
         .map(Into::into)
         .or_else(|| twitch::copied_link(text))
+        .or_else(|| anigamer::copied_link(text))
 }
 
 /// The video at an address from an address bar.

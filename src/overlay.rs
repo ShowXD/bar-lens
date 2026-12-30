@@ -12,6 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, Result, w};
 
+use crate::anigamer::Prompt;
 use crate::control_bar::{self, Control};
 use crate::host::WidgetHost;
 use crate::layout::{Rect, to_pixels};
@@ -153,9 +154,9 @@ impl OverlayHost {
     fn show_video(&self, video: VideoSource) -> Result<()> {
         preview::hide_notice();
         let mut shape = client_area(self.window.0)?;
-        if self.is_expanded {
-            control_bar::show(self.window.0, self.controls, self.dpi);
-            shape.bottom -= self.bar_height();
+        if self.is_expanded || self.prompt().is_some() {
+            control_bar::show(self.window.0, self.controls, self.is_expanded, self.dpi);
+            shape.bottom -= self.bar_height() + self.prompt_height();
         } else {
             control_bar::hide();
         }
@@ -208,11 +209,32 @@ impl OverlayHost {
         if self.is_expanded && i32::from(y) >= client.bottom - self.bar_height() {
             return control_bar::control_at(client, self.controls, self.dpi, x.into(), y.into());
         }
+        // Without the controls, the prompt is too small to be the only place to click on.
+        if let Some(prompt) = self.prompt()
+            && (!self.is_expanded
+                || i32::from(y) >= client.bottom - self.bar_height() - self.prompt_height())
+        {
+            return Some(Control::Prompt(prompt));
+        }
         self.is_expanded = !self.is_expanded;
         None
     }
 
+    fn prompt(&self) -> Option<Prompt> {
+        self.controls.and_then(|controls| controls.prompt)
+    }
+
+    fn prompt_height(&self) -> i32 {
+        if self.prompt().is_none() {
+            return 0;
+        }
+        to_pixels(control_bar::PROMPT_HEIGHT_DIP, self.dpi)
+    }
+
     fn bar_height(&self) -> i32 {
+        if !self.is_expanded {
+            return 0;
+        }
         to_pixels(control_bar::HEIGHT_DIP, self.dpi)
     }
 }

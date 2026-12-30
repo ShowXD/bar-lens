@@ -9,6 +9,7 @@ use windows::Win32::Foundation::{E_ABORT, E_FAIL, E_INVALIDARG, HWND};
 use windows::Win32::UI::Accessibility::IUIAutomation;
 use windows::core::{Error, Result};
 
+use crate::anigamer::Prompt;
 use crate::automation::ComApartment;
 use crate::browser::{self, Browser, FocusLock};
 use crate::clipboard;
@@ -19,7 +20,7 @@ use crate::platform::post;
 use crate::player::Player;
 use crate::tabs::TabId;
 use crate::window;
-use crate::{sites, twitch};
+use crate::{anigamer, sites, twitch};
 
 const STEP_INTERVAL: Duration = Duration::from_millis(500);
 const COMMAND_DELAY: Duration = Duration::from_millis(200);
@@ -27,6 +28,11 @@ const PLAYER_SEARCH_INTERVAL: Duration = Duration::from_secs(2);
 const PLAYER_SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long Twitch may take to play something. A channel that is not live never does.
 const TWITCH_START_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long 動畫瘋 may take to play something once the user has confirmed the age rating. Without an
+/// ad it can wait for 30 seconds first.
+const ANIGAMER_START_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long Windows' media controls may take to list a video that plays with sound.
+const MEDIA_CONTROL_TIMEOUT: Duration = Duration::from_secs(4);
 
 pub enum VideoChoice {
     Link(String),
@@ -61,6 +67,8 @@ pub enum VideoCommand {
     SetVolume(u8),
     /// In thousandths of the video.
     Seek(u16),
+    /// Presses the button on the page that the user agreed to.
+    Answer(Prompt),
 }
 
 /// What the buttons for the video show.
@@ -73,6 +81,8 @@ pub struct VideoControls {
     pub volume: Option<u8>,
     /// In thousandths of the video. `None` for live streams.
     pub progress: Option<u16>,
+    /// What the page waits for.
+    pub prompt: Option<Prompt>,
 }
 
 pub enum VideoEvent {
@@ -226,6 +236,8 @@ fn play(
         let browser = Browser::start(&executable, &profile, &link, is_muted, &wait)?;
         let player = if twitch::is_player(&link) {
             Player::new_twitch(browser.window, &automation)?
+        } else if anigamer::is_player(&link) {
+            Player::new_anigamer(browser.window, &automation)?
         } else {
             Player::new(browser.window, &automation)?
         };
@@ -252,7 +264,7 @@ fn copied_link(text: Option<&str>) -> Result<String> {
     text.and_then(sites::copied_link).ok_or_else(|| {
         Error::new(
             E_INVALIDARG,
-            "找不到 YouTube 或 Twitch 的影片網址。請先複製影片網址。",
+            "找不到 YouTube、Twitch 或動畫瘋的影片網址。請先複製影片網址。",
         )
     })
 }
@@ -272,6 +284,9 @@ fn show(
     let mut has_sound = false;
     let mut volume = None;
     let mut last_controls = None;
+    let mut is_mute_checked = false;
+    let mut playing_since = None;
+    let mut last_prompt = Instant::now();
     let start = Instant::now();
     let mut last = None;
     let mut last_search: Option<Instant> = None;
@@ -310,6 +325,25 @@ fn show(
                     volume = None;
                     last_search = None;
                 }
+            }
+        }
+        // Errors are expected while a page loads.
+        let page = player.anigamer_page().ok().flatten();
+        if let Some(page) = page {
+            if page.prompt.is_some() {
+                last_prompt = Instant::now();
+            }
+            if !page.is_playing || page.is_ad {
+                playing_since = None;
+            } else if playing_since.is_none() {
+                playing_since = Some(Instant::now());
+                has_played = true;
+            }
+            if !has_played && last_prompt.elapsed() > ANIGAMER_START_TIMEOUT {
+                return Err(Error::new(
+                    E_FAIL,
+                    "動畫瘋沒有開始播放，可能是廣告被擋住了。請從右鍵選單開啟瀏覽器設定，在動畫瘋關閉 Brave Shields 或擋廣告的擴充功能。",
+                ));
             }
         }
         // Its page has no player at all while the channel is not live.
@@ -359,13 +393,24 @@ fn show(
                 .and_then(|session| session.map(|session| session.state()).transpose());
             let state = state.ok().flatten();
             has_played |= state.is_some();
+            if !is_mute_checked
+                && playing_since.is_some_and(|since| since.elapsed() > MEDIA_CONTROL_TIMEOUT)
+            {
+                is_mute_checked = true;
+                // Windows leaves out videos that started without sound.
+                if state.is_none() {
+                    player.assume_muted();
+                }
+            }
             let controls = VideoControls {
                 is_playing: state.is_some_and(|state| state.is_playing),
                 has_sound: !browser.is_muted,
                 volume,
                 progress: state
-                    .filter(|state| !state.is_live())
+                    // The user has to watch the ads as the site shows them.
+                    .filter(|state| !state.is_live() && !page.is_some_and(|page| page.is_ad))
                     .map(|state| (state.position / state.end * 1000.0).clamp(0.0, 1000.0) as u16),
+                prompt: page.and_then(|page| page.prompt),
             };
             if last_controls != Some(controls) {
                 last_controls = Some(controls);
@@ -411,6 +456,7 @@ fn execute(
         }
         VideoCommand::ToggleMute => player.toggle_mute(),
         VideoCommand::SetVolume(volume) => player.set_volume(volume),
+        VideoCommand::Answer(prompt) => player.answer(prompt),
         VideoCommand::Seek(progress) => {
             let session = controlled_session(relation, media)?
                 .ok_or_else(|| Error::new(E_FAIL, "nothing is playing"))?;
