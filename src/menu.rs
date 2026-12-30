@@ -10,19 +10,21 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CheckMenuItem, CreatePopupMenu, DestroyMenu, FindWindowExW,
     GetCursorPos, GetForegroundWindow, GetMenuItemCount, GetMenuItemID, GetMenuState,
-    GetWindowThreadProcessId, HHOOK, HMENU, MENUINFO, MENUITEMINFOW, MF_BYPOSITION, MF_CHECKED,
-    MF_GRAYED, MF_HILITE, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MIIM_BITMAP, MIM_STYLE,
-    MNS_CHECKORBMP, MSG, MSGF_MENU, MenuItemFromPoint, SM_CXSMICON, SetForegroundWindow,
+    GetWindowThreadProcessId, HHOOK, HMENU, MENU_ITEM_STATE, MENUINFO, MENUITEMINFOW,
+    MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MF_HILITE, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MFS_DISABLED, MFS_ENABLED, MIIM_BITMAP, MIIM_ID, MIIM_STATE, MIIM_STRING,
+    MIM_STYLE, MNS_CHECKORBMP, MSG, MSGF_MENU, MenuItemFromPoint, SM_CXSMICON, SetForegroundWindow,
     SetMenuInfo, SetMenuItemInfoW, SetWindowsHookExW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TrackPopupMenu, UnhookWindowsHookEx, WH_MSGFILTER, WM_APP, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
-use windows::core::{HSTRING, PCWSTR, Result, w};
+use windows::core::{HSTRING, PCWSTR, PWSTR, Result, w};
 
 use crate::autostart;
 use crate::glyph::Glyph;
 use crate::platform;
 use crate::video::VideoControls;
+use crate::wheel::Wheel;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuCommand {
@@ -65,7 +67,12 @@ const FIRST_INSTRUMENT: usize = 300;
 const FIRST_TAB: usize = 600;
 const FIRST_EPISODE: usize = 900;
 const FIRST_WINDOW: usize = 1000;
+/// The item below the episodes. No list is long enough to use this one.
+const NEXT_PAGE: usize = FIRST_EPISODE - 1;
+const EPISODES_PER_PAGE: usize = 10;
 const RETURN_KEY: usize = 0x0d;
+const PAGE_UP_KEY: usize = 0x21;
+const PAGE_DOWN_KEY: usize = 0x22;
 
 /// A text and whether it is the current choice.
 pub type MenuItem = (String, bool);
@@ -227,13 +234,134 @@ fn adjustment(identifier: usize) -> Option<MenuChoice> {
     }
 }
 
+/// The menu with the episodes, which shows some of them at a time.
+struct EpisodePages<'a> {
+    menu: HMENU,
+    episodes: &'a [MenuItem],
+    page: usize,
+    wheel: Wheel,
+}
+
+impl<'a> EpisodePages<'a> {
+    fn new(menu: &Menu, episodes: &'a [MenuItem]) -> Result<Self> {
+        let first_page = &episodes[..episodes.len().min(EPISODES_PER_PAGE)];
+        MenuBuilder::choices(menu, first_page, FIRST_EPISODE, usize::MAX)?;
+        let pages = Self {
+            menu: menu.0,
+            episodes,
+            page: 0,
+            wheel: Wheel::default(),
+        };
+        if pages.count() > 1 {
+            MenuBuilder::separator(menu)?;
+            let text = HSTRING::from(pages.label());
+            // SAFETY: The text outlives the call, which copies it.
+            unsafe { AppendMenuW(menu.0, MF_STRING, NEXT_PAGE, &text)? };
+        }
+        Ok(pages)
+    }
+
+    fn count(&self) -> usize {
+        self.episodes.len().div_ceil(EPISODES_PER_PAGE)
+    }
+
+    /// As wide as the widest episode, because Windows does not resize an open menu.
+    fn label(&self) -> String {
+        let label = format!(
+            "下一頁（{}／{}，可用滾輪換頁）",
+            self.page + 1,
+            self.count()
+        );
+        let widths = self.episodes.iter().map(|(text, _)| text_width(text));
+        let missing = widths.max().unwrap_or(0).saturating_sub(text_width(&label));
+        label + &"\u{3000}".repeat(missing.div_ceil(2))
+    }
+
+    /// Turns the page if `message` asks for it. Returns whether the menu must not see it.
+    fn handle(&mut self, message: &MSG) -> bool {
+        let steps = match message.message {
+            WM_MOUSEWHEEL => {
+                // SAFETY: The menu exists while it is on the screen.
+                if unsafe { MenuItemFromPoint(None, self.menu, message.pt) } < 0 {
+                    return false;
+                }
+                self.wheel.turn(i32::from((message.wParam.0 >> 16) as i16))
+            }
+            WM_KEYDOWN if highlighted_item(self.menu).is_some() => match message.wParam.0 {
+                PAGE_UP_KEY => -1,
+                PAGE_DOWN_KEY => 1,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let page = self.page.saturating_add_signed(steps);
+        self.show(page.min(self.count().saturating_sub(1)));
+        true
+    }
+
+    fn show_next(&mut self) {
+        self.show((self.page + 1) % self.count());
+    }
+
+    fn show(&mut self, page: usize) {
+        if page == self.page {
+            return;
+        }
+        self.page = page;
+        let first = page * EPISODES_PER_PAGE;
+        for row in 0..EPISODES_PER_PAGE {
+            let (text, state) = match self.episodes.get(first + row) {
+                Some((text, _)) => (literal(text), MFS_ENABLED),
+                None => (String::new(), MFS_DISABLED),
+            };
+            set_item(self.menu, row, FIRST_EPISODE + first + row, &text, state);
+        }
+        // Below the line.
+        let row = EPISODES_PER_PAGE + 1;
+        set_item(self.menu, row, NEXT_PAGE, &self.label(), MFS_ENABLED);
+        repaint_menus();
+    }
+}
+
+/// About how many Latin letters fit into the space of `text`.
+fn text_width(text: &str) -> usize {
+    text.chars()
+        .map(|character| if character.is_ascii() { 1 } else { 2 })
+        .sum()
+}
+
+fn set_item(menu: HMENU, row: usize, identifier: usize, text: &str, state: MENU_ITEM_STATE) {
+    let mut text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let info = MENUITEMINFOW {
+        cbSize: size_of::<MENUITEMINFOW>() as u32,
+        fMask: MIIM_STRING | MIIM_ID | MIIM_STATE,
+        fState: state,
+        wID: identifier as u32,
+        dwTypeData: PWSTR(text.as_mut_ptr()),
+        ..Default::default()
+    };
+    // SAFETY: The text ends with 0 and outlives the call, which copies it.
+    if let Err(error) = unsafe { SetMenuItemInfoW(menu, row as u32, true, &info) } {
+        eprintln!("cannot change an item of the menu: {error}");
+    }
+}
+
+fn highlighted_item(menu: HMENU) -> Option<u32> {
+    // SAFETY: A stale menu only makes the calls fail.
+    unsafe {
+        (0..GetMenuItemCount(Some(menu)).max(0) as u32)
+            .find(|index| GetMenuState(menu, *index, MF_BYPOSITION) & MF_HILITE.0 != 0)
+    }
+}
+
 /// The menu on the screen. Windows closes a menu with every choice, so choices that should leave
 /// it open are taken out of the menu's own message loop.
 struct OpenMenu<'a> {
     window: HWND,
     /// The menus with choices that leave them open. Submenus come before the menu they belong to,
     /// where their item is highlighted as well.
-    adjustable: [HMENU; 5],
+    adjustable: [HMENU; 6],
+    episodes: Option<EpisodePages<'a>>,
     /// What the item shows without a check mark.
     autostart_symbol: Option<HBITMAP>,
     on_event: &'a mut dyn FnMut(MenuEvent),
@@ -248,6 +376,11 @@ impl OpenMenu<'_> {
             (self.on_event)(MenuEvent::Message(message.message));
             return false;
         }
+        if let Some(episodes) = &mut self.episodes
+            && episodes.handle(message)
+        {
+            return true;
+        }
         // A menu that sees only one half of a click does not close any more.
         if matches!(message.message, WM_LBUTTONUP | WM_RBUTTONUP) {
             return std::mem::take(&mut self.has_hidden_press);
@@ -260,9 +393,7 @@ impl OpenMenu<'_> {
         let chosen = self.adjustable.into_iter().find_map(|menu| unsafe {
             let index = match message.message {
                 _ if is_press => u32::try_from(MenuItemFromPoint(None, menu, message.pt)).ok(),
-                WM_KEYDOWN if message.wParam.0 == RETURN_KEY => (0..GetMenuItemCount(Some(menu))
-                    as u32)
-                    .find(|index| GetMenuState(menu, *index, MF_BYPOSITION) & MF_HILITE.0 != 0),
+                WM_KEYDOWN if message.wParam.0 == RETURN_KEY => highlighted_item(menu),
                 _ => None,
             }?;
             Some((menu, index))
@@ -279,6 +410,13 @@ impl OpenMenu<'_> {
         };
         if state & MF_GRAYED.0 != 0 {
             return false;
+        }
+        if identifier as usize == NEXT_PAGE
+            && let Some(episodes) = &mut self.episodes
+        {
+            episodes.show_next();
+            self.has_hidden_press = is_press;
+            return true;
         }
         let Some(choice) = adjustment(identifier as usize) else {
             return false;
@@ -471,12 +609,15 @@ pub fn show(
         w!("播放剪貼簿中的網址(&P)"),
     )?;
     let season = MenuBuilder::menu()?;
-    match &submenus.season {
-        Ok(episodes) => MenuBuilder::choices(&season, episodes, FIRST_EPISODE, usize::MAX)?,
-        Err(reason) => MenuBuilder::note(&season, reason)?,
-    }
+    let episodes = match &submenus.season {
+        Ok(episodes) => Some(EpisodePages::new(&season, episodes)?),
+        Err(reason) => {
+            MenuBuilder::note(&season, reason)?;
+            None
+        }
+    };
     let anigamer = MenuBuilder::menu()?;
-    builder.submenu(&anigamer, season, '\u{E787}', w!("本季新番(&N)"))?;
+    let season = builder.submenu(&anigamer, season, '\u{E787}', w!("本季新番(&N)"))?;
     builder.submenu(&video, anigamer, '\u{E8B2}', w!("動畫瘋(&A)"))?;
     let windows = MenuBuilder::menu()?;
     MenuBuilder::choices(&windows, &submenus.windows, FIRST_WINDOW, usize::MAX)?;
@@ -567,7 +708,15 @@ pub fn show(
         let _ = SetForegroundWindow(window);
         let mut open = OpenMenu {
             window,
-            adjustable: [chart_places, video_places, settings, instruments, video],
+            adjustable: [
+                chart_places,
+                video_places,
+                settings,
+                instruments,
+                season,
+                video,
+            ],
+            episodes,
             autostart_symbol,
             on_event,
             has_hidden_press: false,
@@ -586,6 +735,10 @@ pub fn show(
         BROWSER.set(None);
         choice
     };
+    // Only by dragging the mouse to it.
+    if choice.0 as usize == NEXT_PAGE {
+        return Ok(None);
+    }
     if let Some(index) = (choice.0 as usize).checked_sub(FIRST_WINDOW) {
         return Ok(Some(MenuChoice::Window(index)));
     }
@@ -611,5 +764,27 @@ mod tests {
     #[test]
     fn keeps_texts_literal() {
         assert_eq!(literal("R&D\tplan"), "R&&D plan");
+    }
+
+    #[test]
+    fn turns_the_pages_of_episodes() {
+        let episodes: Vec<MenuItem> = (0..23)
+            .map(|index| (format!("第{index}集"), false))
+            .collect();
+        let menu = MenuBuilder::menu().unwrap();
+        let mut pages = EpisodePages::new(&menu, &episodes).unwrap();
+        // SAFETY: The menu exists.
+        let identifier = |row| unsafe { GetMenuItemID(menu.0, row) } as usize;
+        let is_empty = |row| unsafe { GetMenuState(menu.0, row, MF_BYPOSITION) } & MF_GRAYED.0 != 0;
+        assert_eq!(identifier(9), FIRST_EPISODE + 9);
+        assert_eq!(identifier(11), NEXT_PAGE);
+        pages.show_next();
+        pages.show_next();
+        assert_eq!(identifier(2), FIRST_EPISODE + 22);
+        assert!(!is_empty(2) && is_empty(3));
+        assert_eq!(identifier(11), NEXT_PAGE);
+        pages.show_next();
+        assert_eq!(identifier(0), FIRST_EPISODE);
+        assert!(!is_empty(3));
     }
 }
