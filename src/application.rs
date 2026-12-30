@@ -605,6 +605,8 @@ impl Application {
                 .map(|instrument| (instrument.name.to_string(), instrument.id == shown.id))
                 .collect(),
         };
+        // Also away from the widget.
+        self.wheel.listen(self.controller, true);
         let choice = menu::show(
             self.controller,
             has_video,
@@ -622,6 +624,7 @@ impl Application {
             eprintln!("cannot show the menu: {error}");
             None
         });
+        self.wheel.listen(self.controller, false);
         match choice {
             Some(MenuChoice::Command(MenuCommand::Quit)) => return true,
             Some(MenuChoice::Tab(index)) => {
@@ -817,6 +820,7 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
             }
             WM_TIMER if message.hwnd == controller.0 && message.wParam.0 == CHART_TIMER => {
                 application.refresh_widget();
+                application.season.keep_updated(now());
             }
             WM_TIMER if message.hwnd == controller.0 && message.wParam.0 == HOVER_TIMER => {
                 application.follow_pointer();

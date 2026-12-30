@@ -304,13 +304,14 @@ Phase 1 固定放在通知區左側。正式版本要能選擇靠左或靠右，
   - 播放狀態與進度來自 Windows 的媒體控制。廣告期間不顯示進度，也不能調整音量，因為方向鍵此時會捲動網頁。
   - 網頁不透露音量，所以在使用者第一次調整之前，顯示的 50% 只是假設。網頁會記住靜音；以靜音開始的影片不會出現在媒體控制中，此時顯示為靜音，並在取消靜音前無法暫停或調整進度 `[推論]`。
   - Brave Shields 會擋掉廣告程式。登入的設定檔因此超過 45 秒停在「Loading」，對該網站關閉 Shields 後正常；隔離的設定檔則等約 30 秒後直接播正片 `[實測]`。60 秒內沒有開始播放就結束，並提示檢查 Shields。
-  - 本季新番（#57）：讀取公開首頁 `https://ani.gamer.com.tw/` 的 HTML，不登入、不帶 Cookie，約 390 KB。開啟選單時，資料超過 1 小時才在工作執行緒讀取，結果只留在記憶體。格式沒有文件，讀不到時選單顯示「無法取得」。`robots.txt` 沒有限制首頁，條款沒有提到讀取頁面資料 `[文件]`（2026-12-30 查證）。以 `cargo test -- --ignored reads_the_real --nocapture` 檢查格式是否仍相符。
+  - 本季新番（#57）：讀取公開首頁 `https://ani.gamer.com.tw/` 的 HTML，不登入、不帶 Cookie，約 390 KB。啟動後 10 秒內先在工作執行緒讀取一次；作品通常更新的時段（11:50–12:30、20:25–21:00、22:55–01:30，依使用者提供的時間）每 10 分鐘讀取一次；其他時間只在開啟選單且資料超過 1 小時才讀取。讀取失敗且沒有清單時，每 10 分鐘重試。一天約 25 次、10 MB。結果只留在記憶體。格式沒有文件，讀不到時選單顯示「無法取得」。`robots.txt` 沒有限制首頁，條款沒有提到讀取頁面資料 `[文件]`（2026-12-30 查證）。以 `cargo test -- --ignored reads_the_real --nocapture` 檢查格式是否仍相符。
   - [服務條款](https://ani.gamer.com.tw/animeRule.php)（2024-06-03 版，2026-12-30 查證）限個人或家庭設備，須依動畫瘋提供的方式觀賞，免費方案不得規避廣告正常播放 `[文件]`。因此 BarLens 不自動按任何按鈕，也不處理廣告。這種顯示方式是否允許，條款沒有說明，只供個人使用。
 - Windows Graphics Capture 是備案。移除擷取邊框需要使用者同意，並在 package manifest 宣告 `graphicsCaptureWithoutBorder`。`[文件]` [IsBorderRequired](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired) 未封裝的 Portable EXE 因此可能無法移除邊框 `[推論]`。
 - **控制影片**（#12），以下皆為 `[實測]`（E1，build 26300.10251，2026-12-24）：
   - 播放、暫停與跳轉使用系統媒體控制。跟隨時控制使用者的瀏覽器，影片會跟著變。
   - 靜音與音量用 YouTube 的快速鍵（M、上、下）：以 UI Automation 讓播放器取得焦點，傳送按鍵，約 0.1 秒後把焦點還給原本的視窗。這段時間使用者的輸入會進到影片視窗。使用者已切換視窗時不歸還。
   - 選單開啟時調整音量，Windows 會因焦點移到瀏覽器而對選單的擁有者送出 `WM_CANCELMODE` 與 `WM_NCACTIVATE`，並關閉選單。前景屬於影片瀏覽器時，BarLens 不處理這兩個訊息，選單因此保持開啟。沒有焦點時，YouTube 不接受快速鍵 `[實測]`（E1，2026-12-29，Brave）。
+  - 選單開啟時，Windows 的選單迴圈不會把 `WM_MOUSEWHEEL` 交給 `WH_MSGFILTER`，但 `WM_INPUT` 會 `[實測]`（build 26300.10251，2026-12-30，E1）。因此選單開啟期間以 raw input 取得滾輪。
   - 前景視窗可能是瀏覽器內的網頁子視窗，因此以最上層的視窗判斷是否需要歸還焦點 `[實測]`（E1，2026-12-29，Brave）。
   - `SetForegroundWindow` 被拒絕時仍回報成功，因此要再檢查前景視窗，失敗時改用 UI Automation 的 `SetFocus`。
   - 按下網頁按鈕（例如直播的即時按鈕）同樣會搶走焦點，因此也要歸還。

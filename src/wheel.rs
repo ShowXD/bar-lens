@@ -14,7 +14,7 @@ use windows::core::Result;
 /// What Windows reports for one notch. Precise wheels and touchpads report parts of it.
 const NOTCH: i32 = 120;
 
-/// Listens only while the pointer is above the widget, because every movement of the mouse causes a
+/// Listens only while the pointer is above the widget or a menu is open, because every movement of the mouse causes a
 /// message.
 #[derive(Default)]
 pub struct Wheel {
