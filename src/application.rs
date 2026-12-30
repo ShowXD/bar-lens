@@ -605,6 +605,8 @@ impl Application {
                 .map(|instrument| (instrument.name.to_string(), instrument.id == shown.id))
                 .collect(),
         };
+        // Also away from the widget.
+        self.wheel.listen(self.controller, true);
         let choice = menu::show(
             self.controller,
             has_video,
@@ -622,6 +624,7 @@ impl Application {
             eprintln!("cannot show the menu: {error}");
             None
         });
+        self.wheel.listen(self.controller, false);
         match choice {
             Some(MenuChoice::Command(MenuCommand::Quit)) => return true,
             Some(MenuChoice::Tab(index)) => {
