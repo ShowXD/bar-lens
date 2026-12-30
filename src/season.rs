@@ -2,6 +2,7 @@
 //! the source.
 
 use std::cmp::Reverse;
+use std::ops::Range;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -11,10 +12,20 @@ use windows::core::{Error, Result};
 use crate::anigamer;
 use crate::http;
 use crate::preview::short_title;
+use crate::sessions::Day;
 
 const SERVER: &str = "ani.gamer.com.tw";
 const PATH: &str = "/";
 const UPDATE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// While new episodes are expected, and after a failure.
+const SHORT_UPDATE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// When most episodes appear, in minutes of the day in Taiwan.
+const RELEASE_TIMES: [Range<i64>; 4] = [
+    0..90,
+    11 * 60 + 50..12 * 60 + 30,
+    20 * 60 + 25..21 * 60,
+    22 * 60 + 55..24 * 60,
+];
 /// The menu has no more identifiers for them. A season has about half as many.
 const MAXIMUM_EPISODES: usize = 100;
 
@@ -30,18 +41,37 @@ pub struct Episode {
 pub struct Season {
     episodes: Vec<Episode>,
     updated: Option<Instant>,
+    requested: Option<Instant>,
     update: Option<Receiver<Result<Vec<Episode>>>>,
 }
 
 impl Season {
+    /// Keeps a list ready for the menu. Has to be called regularly.
+    pub fn keep_updated(&mut self, now: i64) {
+        self.receive();
+        let was_just_requested = self
+            .requested
+            .is_some_and(|requested| requested.elapsed() < SHORT_UPDATE_INTERVAL);
+        if !was_just_requested && (self.episodes.is_empty() || is_release_time(now)) {
+            self.start_update();
+        }
+    }
+
     /// Reads the page in the background unless the list is recent.
     pub fn request(&mut self) {
         let is_recent = self
             .updated
             .is_some_and(|updated| updated.elapsed() < UPDATE_INTERVAL);
-        if is_recent || self.update.is_some() {
+        if !is_recent {
+            self.start_update();
+        }
+    }
+
+    fn start_update(&mut self) {
+        if self.update.is_some() {
             return;
         }
+        self.requested = Some(Instant::now());
         let (sender, update) = channel();
         self.update = Some(update);
         std::thread::spawn(move || {
@@ -50,31 +80,38 @@ impl Season {
         });
     }
 
+    fn receive(&mut self) {
+        let Some(outcome) = self.update.as_ref().map(Receiver::try_recv) else {
+            return;
+        };
+        match outcome {
+            Err(TryRecvError::Empty) => return,
+            Ok(Ok(episodes)) => {
+                self.episodes = episodes;
+                self.updated = Some(Instant::now());
+            }
+            Ok(Err(error)) => eprintln!("cannot read the season: {error}"),
+            Err(TryRecvError::Disconnected) => eprintln!("the thread for the season panicked"),
+        }
+        self.update = None;
+    }
+
     /// The latest list, or why there is none.
     pub fn episodes(&mut self) -> std::result::Result<&[Episode], &'static str> {
-        match self.update.as_ref().map(Receiver::try_recv) {
-            Some(Err(TryRecvError::Empty)) if self.episodes.is_empty() => {
-                return Err("載入中，請稍後再開啟選單");
-            }
-            None | Some(Err(TryRecvError::Empty)) => {}
-            Some(outcome) => {
-                self.update = None;
-                match outcome {
-                    Ok(Ok(episodes)) => {
-                        self.episodes = episodes;
-                        self.updated = Some(Instant::now());
-                    }
-                    // The next menu tries again.
-                    Ok(Err(error)) => eprintln!("cannot read the season: {error}"),
-                    Err(_) => eprintln!("the thread for the season panicked"),
-                }
-            }
+        self.receive();
+        if !self.episodes.is_empty() {
+            Ok(&self.episodes)
+        } else if self.update.is_some() {
+            Err("載入中，請稍後再開啟選單")
+        } else {
+            Err("無法取得")
         }
-        if self.episodes.is_empty() {
-            return Err("無法取得");
-        }
-        Ok(&self.episodes)
     }
+}
+
+fn is_release_time(now: i64) -> bool {
+    let minute = (now - Day::at(now).time(0)) / 60;
+    RELEASE_TIMES.iter().any(|times| times.contains(&minute))
 }
 
 fn read() -> Result<Vec<Episode>> {
@@ -215,6 +252,20 @@ mod tests {
     fn limits_the_list() {
         let cards = vec![card("1", "甲", "1", "01/02"); MAXIMUM_EPISODES + 1];
         assert_eq!(parse(&page(&cards)).len(), MAXIMUM_EPISODES);
+    }
+
+    #[test]
+    fn knows_when_episodes_appear() {
+        let is_release_time = |hour: i64, minute: i64| {
+            let day = Day::from_date(2026, 12, 30).unwrap();
+            is_release_time(day.time((hour * 60 + minute) * 60))
+        };
+        for (hour, minute) in [(0, 0), (1, 29), (12, 0), (20, 30), (23, 0), (23, 59)] {
+            assert!(is_release_time(hour, minute), "{hour}:{minute}");
+        }
+        for (hour, minute) in [(1, 30), (11, 49), (12, 30), (21, 0), (22, 54)] {
+            assert!(!is_release_time(hour, minute), "{hour}:{minute}");
+        }
     }
 
     #[test]

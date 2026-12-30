@@ -817,6 +817,7 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
             }
             WM_TIMER if message.hwnd == controller.0 && message.wParam.0 == CHART_TIMER => {
                 application.refresh_widget();
+                application.season.keep_updated(now());
             }
             WM_TIMER if message.hwnd == controller.0 && message.wParam.0 == HOVER_TIMER => {
                 application.follow_pointer();
