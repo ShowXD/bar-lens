@@ -122,7 +122,7 @@ Windows Platform（唯一含 unsafe 的層）
 | 選單與輸入 | `menu`、`picker`、`tray`、`input`、`wheel`、`glyph` |
 | 走勢圖 | `chart`（計算內容）、`render`（繪圖）、`quotes`、`sessions`、`holidays` |
 | Fugle 行情 | `fugle`、`key`、`watchlist` |
-| 影片 | `video`（工作執行緒）、`browser`（瀏覽器程序）、`player`、`follow`（同步）、`tabs`（讀取分頁）、`media`、`sites`（各網站的共同介面）、`youtube`、`twitch` |
+| 影片 | `video`（工作執行緒）、`browser`（瀏覽器程序）、`player`、`follow`（同步）、`tabs`（讀取分頁）、`media`、`season` 與 `history`（動畫瘋的清單）、`sites`（各網站的共同介面）、`youtube`、`twitch` |
 | 位置 | `taskbar`（量測）、`layout`（純計算）、`placement`（使用者的選擇） |
 | Windows 共用功能 | `window`、`platform`、`automation`、`http`、`clipboard`、`autostart` |
 | 監看與測試工具 | `watchdog`、`dwm_probe` |
