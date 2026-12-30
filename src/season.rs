@@ -15,7 +15,8 @@ use crate::preview::short_title;
 const SERVER: &str = "ani.gamer.com.tw";
 const PATH: &str = "/";
 const UPDATE_INTERVAL: Duration = Duration::from_secs(60 * 60);
-const MAXIMUM_EPISODES: usize = 20;
+/// The menu has no more identifiers for them. A season has about half as many.
+const MAXIMUM_EPISODES: usize = 100;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Episode {
