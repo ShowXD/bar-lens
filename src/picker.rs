@@ -63,13 +63,15 @@ const DOWN_KEY: usize = 0x28;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Category {
     Season,
+    History,
     Tabs,
     Windows,
 }
 
 /// In the order of `Category`.
-const CATEGORIES: [(Category, &str); 3] = [
+const CATEGORIES: [(Category, &str); 4] = [
     (Category::Season, "本季新番"),
+    (Category::History, "觀看紀錄"),
     (Category::Tabs, "跟隨瀏覽器分頁"),
     (Category::Windows, "預覽視窗"),
 ];
@@ -78,6 +80,8 @@ const CATEGORIES: [(Category, &str); 3] = [
 pub enum Choice {
     /// The link to an episode.
     Episode(String),
+    /// Leaves the window open.
+    ReadHistory,
     Tab(TabId),
     Window(WindowSource),
 }
@@ -621,7 +625,7 @@ mod tests {
     fn finds_what_is_below_the_pointer() {
         let mut view = view(12);
         let row = |row: i32| HEADER_HEIGHT_DIP + row * ROW_HEIGHT_DIP + 1;
-        let categories = [0, CATEGORY_WIDTH_DIP, 3 * CATEGORY_WIDTH_DIP];
+        let categories = [0, CATEGORY_WIDTH_DIP, 4 * CATEGORY_WIDTH_DIP];
         assert_eq!(
             categories.map(|x| view.target_at(x, 0, 96)),
             [Some(Target::Category(0)), Some(Target::Category(1)), None]

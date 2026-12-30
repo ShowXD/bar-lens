@@ -13,6 +13,7 @@ mod dwm_probe;
 mod follow;
 mod fugle;
 mod glyph;
+mod history;
 mod holidays;
 mod host;
 mod http;
