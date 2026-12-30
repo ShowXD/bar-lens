@@ -2,7 +2,11 @@
 
 BarLens 是以 Rust 開發的 Windows 11 工作列小工具，讓你不必開啟額外視窗，就能直接在工作列看到走勢圖與影片。
 
+![工作列上的走勢圖與影片](docs/images/taskbar.png)
+
 > **目前狀態：開發中的個人專案。** 只在一台電腦上測試過，進度見 [ROADMAP.md](ROADMAP.md)。
+
+**[下載最新版本](https://github.com/ShowXD/bar-lens/releases/latest)**：取得 `barlens.exe` 後直接執行，不需要安裝。
 
 ## 功能
 
@@ -18,6 +22,8 @@ BarLens 是以 Rust 開發的 Windows 11 工作列小工具，讓你不必開啟
 - 也可以預覽其他視窗的即時畫面。
 - 點擊影片可放大，並使用暫停、靜音、音量、進度與關閉按鈕。
 
+![放大後的影片與控制按鈕](docs/images/player.png)
+
 ### 設定
 
 走勢圖與影片可以各自選擇螢幕，以及靠左或靠近通知區。BarLens 也可以在開機時自動啟動。
@@ -26,10 +32,12 @@ BarLens 不是看盤軟體，不提供下單功能，也不會要求交易權限
 
 ## 使用方式
 
-1. [從原始碼建置](#從原始碼建置)後執行 `target\release\barlens.exe`，或從 GitHub Releases 下載 `barlens.exe`。`main-build` 是最新的預覽版。執行檔沒有數位簽章，Windows 可能顯示警告。
+1. 從 [Releases](https://github.com/ShowXD/bar-lens/releases/latest) 下載並執行 `barlens.exe`，或自行[從原始碼建置](#從原始碼建置)。執行檔沒有數位簽章，Windows 可能顯示警告。
 2. 在通知區的 BarLens 圖示上按左鍵或右鍵開啟選單。
 3. 從「設定 → Fugle 金鑰」輸入金鑰，再從「設定 → 自選股票」輸入代號，例如 `2330 0050`。
 4. 第一次播放影片之前，可從「設定 → 影片瀏覽器」登入 YouTube、Twitch 或安裝擴充功能。
+
+![主選單、影片選單與設定選單](docs/images/menu.png)
 
 工作列空間不足時，走勢圖會先縮小再隱藏，影片則會直接隱藏。
 
@@ -104,3 +112,5 @@ cargo test
 ## 授權
 
 BarLens 的程式碼採用 [MIT License](LICENSE)。使用的 Rust 套件各有授權，都可採用 MIT；`unicode-ident` 另含 Unicode-3.0。授權不包含行情資料與影片內容。
+
+截圖中的行情是模擬資料，影片是 [Big Buck Bunny](https://peach.blender.org/)，© 2008 Blender Foundation，採用 [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)。
