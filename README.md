@@ -18,6 +18,7 @@ BarLens 是以 Rust 開發的 Windows 11 工作列小工具，讓你不必開啟
 
 ### 影片與視窗預覽
 
+- 播放剪貼簿中的動畫瘋影片網址。分級確認、跳過廣告與下一集會顯示在畫面上，由你點一下才執行。
 - 在工作列播放 YouTube 與 Twitch 的影片或直播：播放剪貼簿中的網址、接手瀏覽器目前的影片，或跟隨選定的瀏覽器分頁。跟隨時聲音仍由原本的瀏覽器播放。
 - 也可以預覽其他視窗的即時畫面。
 - 點擊影片可放大，並使用暫停、靜音、音量、進度與關閉按鈕。
@@ -35,7 +36,7 @@ BarLens 不是看盤軟體，不提供下單功能，也不會要求交易權限
 1. 從 [Releases](https://github.com/ShowXD/bar-lens/releases/latest) 下載並執行 `barlens.exe`，或自行[從原始碼建置](#從原始碼建置)。執行檔沒有數位簽章，Windows 可能顯示警告。
 2. 在通知區的 BarLens 圖示上按左鍵或右鍵開啟選單。
 3. 從「設定 → Fugle 金鑰」輸入金鑰，再從「設定 → 自選股票」輸入代號，例如 `2330 0050`。
-4. 第一次播放影片之前，可從「設定 → 影片瀏覽器」登入 YouTube、Twitch 或安裝擴充功能。
+4. 第一次播放影片之前，可從「設定 → 影片瀏覽器」登入 YouTube、Twitch、動畫瘋或安裝擴充功能。使用 Brave 播放動畫瘋時，請對 `ani.gamer.com.tw` 關閉 Shields，否則網站可能停在載入中。
 
 ![主選單、影片選單與設定選單](docs/images/menu.png)
 
@@ -97,7 +98,7 @@ cargo test
 - Windows 11 沒有提供把第三方元件放進工作列的公開 API。BarLens 依賴未公開的工作列行為，Windows 更新後可能失效。
 - BarLens 不修改系統檔案，也不使用 DLL Injection。
 - 行情僅供參考，不構成投資建議。
-- BarLens 是個人專案，與 Microsoft、Fugle、YouTube、Twitch 沒有關聯。
+- BarLens 是個人專案，與 Microsoft、Fugle、YouTube、Twitch、巴哈姆特動畫瘋沒有關聯。
 - 影片功能供個人、非商業用途。它只顯示網頁中的播放器，各平台的條款沒有明確說明是否允許，使用前請自行確認，見 [ARCHITECTURE.md](ARCHITECTURE.md#live-preview)。BarLens 不下載影片，也不繞過內容保護或年齡驗證。
 
 ## 文件

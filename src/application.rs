@@ -426,6 +426,7 @@ impl Application {
             Some(Control::Mute) => self.control_video(VideoCommand::ToggleMute),
             Some(Control::Volume(volume)) => self.control_video(VideoCommand::SetVolume(volume)),
             Some(Control::Progress(progress)) => self.control_video(VideoCommand::Seek(progress)),
+            Some(Control::Prompt(prompt)) => self.control_video(VideoCommand::Answer(prompt)),
             Some(Control::Close) => self.close_video(),
             None => self.refresh_overlay(),
         }

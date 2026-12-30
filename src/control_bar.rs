@@ -1,4 +1,4 @@
-//! The buttons below the enlarged video.
+//! The buttons below the video.
 
 use std::cell::Cell;
 
@@ -10,11 +10,14 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::core::{PCWSTR, Result, w};
 
+use crate::anigamer::Prompt;
 use crate::layout::{Rect, to_pixels};
 use crate::video::VideoControls;
 use crate::window::client_area;
 
 pub const HEIGHT_DIP: i32 = 40;
+pub const PROMPT_HEIGHT_DIP: i32 = 16;
+const PROMPT_TEXT_HEIGHT_DIP: i32 = 12;
 const BUTTON_WIDTH_DIP: i32 = 44;
 const VOLUME_WIDTH_DIP: i32 = 80;
 const PROGRESS_MARGIN_DIP: i32 = 16;
@@ -40,12 +43,15 @@ pub enum Control {
     Volume(u8),
     /// In thousandths of the video.
     Progress(u16),
+    Prompt(Prompt),
     Close,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Bar {
     controls: Option<VideoControls>,
+    /// Only the prompt is there otherwise.
+    is_expanded: bool,
     dpi: u32,
 }
 
@@ -55,8 +61,12 @@ thread_local! {
 }
 
 /// Shows the bar with these values in `window`.
-pub fn show(window: HWND, controls: Option<VideoControls>, dpi: u32) {
-    let bar = Some(Bar { controls, dpi });
+pub fn show(window: HWND, controls: Option<VideoControls>, is_expanded: bool, dpi: u32) {
+    let bar = Some(Bar {
+        controls,
+        is_expanded,
+        dpi,
+    });
     if BAR.replace(bar) != bar {
         // SAFETY: The window belongs to this thread.
         let _ = unsafe { InvalidateRect(Some(window), None, false) };
@@ -171,6 +181,26 @@ pub fn paint(window: HWND) {
 
 fn draw(canvas: HDC, window: HWND, bar: Bar) -> Result<()> {
     let client = client_area(window)?;
+    let bar_top = if bar.is_expanded {
+        client.bottom - to_pixels(HEIGHT_DIP, bar.dpi)
+    } else {
+        client.bottom
+    };
+    if let Some(prompt) = bar.controls.and_then(|controls| controls.prompt) {
+        let area = Rect {
+            left: 0,
+            top: bar_top - to_pixels(PROMPT_HEIGHT_DIP, bar.dpi),
+            right: client.right,
+            bottom: bar_top,
+        };
+        fill(canvas, area, PROGRESS);
+        let height = to_pixels(PROMPT_TEXT_HEIGHT_DIP, bar.dpi);
+        let font = w!("Microsoft JhengHei UI");
+        draw_text(canvas, area, font, height, BACKGROUND, prompt.text());
+    }
+    if !bar.is_expanded {
+        return Ok(());
+    }
     let layout = Layout::new(client.right, client.bottom, bar.controls, bar.dpi);
     let volume = bar.controls.and_then(|controls| controls.volume);
     let is_playing = bar.controls.is_some_and(|controls| controls.is_playing);
@@ -290,6 +320,7 @@ mod tests {
             has_sound,
             volume: None,
             progress,
+            prompt: None,
         };
         Layout::new(480, 310, Some(controls), 96).control_at(x, y)
     }
