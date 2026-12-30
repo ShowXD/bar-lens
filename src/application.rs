@@ -519,7 +519,7 @@ impl Application {
         self.tabs = Some(tabs);
         let controller = self.controller.0 as isize;
         std::thread::spawn(move || {
-            let tabs = tabs::youtube_tabs().unwrap_or_else(|error| {
+            let tabs = tabs::video_tabs().unwrap_or_else(|error| {
                 eprintln!("cannot list the tabs: {error}");
                 Vec::new()
             });

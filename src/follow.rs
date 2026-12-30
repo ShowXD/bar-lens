@@ -1,4 +1,4 @@
-//! Finds the YouTube video in the user's browser and keeps the one in BarLens in step with it.
+//! Finds the video in the user's browser and keeps the one in BarLens in step with it.
 //! What `tabs` says about privacy applies here, too.
 
 use std::time::{Duration, Instant};
@@ -8,8 +8,8 @@ use windows::Win32::UI::Accessibility::IUIAutomation;
 use windows::core::{Error, Result};
 
 use crate::media::{MediaControl, MediaSession, MediaState};
+use crate::sites;
 use crate::tabs::{self, Tab, TabId};
-use crate::youtube;
 
 /// Smaller differences are not worth the interruption of a jump.
 const ALLOWED_DRIFT_SECONDS: f64 = 2.0;
@@ -23,21 +23,13 @@ const CLOSED_AFTER: Duration = Duration::from_secs(3);
 const GO_BACK_AFTER: Duration = Duration::from_secs(10);
 const ADDRESS_DELAY: Duration = Duration::from_millis(500);
 
-/// Window titles have repeated spaces collapsed as HTML requires, but media titles do not.
-fn collapse_whitespace(title: &str) -> String {
-    title.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// The video whose title is `title`, if its tab is the active one of its window.
-fn find_video(automation: &IUIAutomation, title: &str) -> Result<Option<String>> {
-    let title = collapse_whitespace(title);
-    if title.is_empty() {
-        return Ok(None);
-    }
+/// The video that `session` plays, if its tab is the active one of its window.
+fn find_video(automation: &IUIAutomation, session: &MediaSession) -> Result<Option<String>> {
+    let (title, artist) = (session.title()?, session.artist()?);
     Ok(tabs::active(automation)?
         .iter()
-        .filter(|tab| collapse_whitespace(&tab.title).contains(&title))
-        .find_map(|tab| youtube::video_id(&tab.address).map(Into::into)))
+        .filter(|tab| sites::shows(&tab.title, &title, &artist))
+        .find_map(|tab| sites::video(&tab.address)))
 }
 
 /// What the user's browser was playing when BarLens looked.
@@ -50,11 +42,10 @@ pub fn find_original(automation: &IUIAutomation, media: &MediaControl) -> Result
     let session = media
         .user_session()?
         .ok_or_else(|| Error::new(E_FAIL, "瀏覽器沒有正在播放的影片。"))?;
-    let title = session.title()?;
-    let video = find_video(automation, &title)?.ok_or_else(|| {
+    let video = find_video(automation, &session)?.ok_or_else(|| {
         Error::new(
             E_FAIL,
-            "找不到播放中的 YouTube 分頁。請先切換到影片所在的分頁。",
+            "找不到播放中的 YouTube 或 Twitch 分頁。請先切換到影片所在的分頁。",
         )
     })?;
     Ok(Original {
@@ -114,7 +105,7 @@ pub enum Change {
 
 /// What the followed tab shows.
 enum Shown {
-    /// The tab is closed or left YouTube.
+    /// The tab is closed or left the video sites.
     Nothing,
     /// The user is probably choosing the next video.
     OtherPage,
@@ -125,9 +116,9 @@ enum Shown {
 impl Shown {
     fn of(name: Option<&str>) -> Self {
         match name {
-            Some(name) => match youtube::video_title(name) {
+            Some(name) => match sites::title(name) {
                 Some(title) => Self::Video(title.into()),
-                None if name.contains("YouTube") => Self::OtherPage,
+                None if sites::is_other_page(name) => Self::OtherPage,
                 None => Self::Nothing,
             },
             None => Self::Nothing,
@@ -212,6 +203,8 @@ pub struct Follower {
     unconfirmed: Option<String>,
     last_seek: Option<Instant>,
     last_search: Option<Instant>,
+    /// The user has opened another video in the tab.
+    pub has_changed: bool,
 }
 
 impl Follower {
@@ -232,9 +225,11 @@ impl Follower {
             std::thread::sleep(ADDRESS_DELAY);
         }
         let name = tab.name()?;
-        let (Some(title), Some(video)) = (youtube::video_title(&name), tab.video(automation))
-        else {
-            return Err(Error::new(E_FAIL, "這個分頁沒有開啟 YouTube 影片。"));
+        let (Some(title), Some(video)) = (sites::title(&name), tab.video(automation)) else {
+            return Err(Error::new(
+                E_FAIL,
+                "這個分頁沒有開啟 YouTube 或 Twitch 的影片。",
+            ));
         };
         let position = position_in(media, Some(&name))?;
         let follower = Self {
@@ -244,6 +239,7 @@ impl Follower {
             unconfirmed: None,
             last_seek: None,
             last_search: None,
+            has_changed: false,
         };
         Ok((follower, video, position))
     }
@@ -263,7 +259,7 @@ impl Follower {
             self.tab = tab;
             name = self.tab.name().ok();
         }
-        let own_title = youtube::video_title(own_title);
+        let own_title = sites::title(own_title);
         let shown = Shown::of(name.as_deref());
         match self.watch.step(shown, own_title, Instant::now()) {
             Step::Stay => {}
@@ -303,7 +299,7 @@ impl Follower {
     fn find_moved_tab(&self, automation: &IUIAutomation) -> Result<Option<Tab>> {
         let mut same = tabs::all(automation)?.into_iter().filter(|tab| {
             tab.name()
-                .is_ok_and(|name| youtube::video_title(&name) == Some(&self.watch.title))
+                .is_ok_and(|name| sites::title(&name) == Some(&self.watch.title))
         });
         // With several of them nobody knows which one it is.
         Ok(same.next().filter(|_| same.next().is_none()))
@@ -339,6 +335,7 @@ impl Follower {
         }
         self.watch = Watch::new(title);
         self.video = Some(video.clone());
+        self.has_changed = true;
         let position = position_in(media, self.tab.name().ok().as_deref())?;
         Ok(Change::Video { video, position })
     }
@@ -364,8 +361,7 @@ fn session_of(media: &MediaControl, tab: &str) -> Result<Option<MediaSession>> {
     let Some(session) = media.user_session()? else {
         return Ok(None);
     };
-    let title = collapse_whitespace(&session.title()?);
-    let is_same = !title.is_empty() && collapse_whitespace(tab).contains(&title);
+    let is_same = sites::shows(tab, &session.title()?, &session.artist()?);
     Ok(is_same.then_some(session))
 }
 
@@ -393,14 +389,6 @@ fn is_due(last: &mut Option<Instant>, interval: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ignores_repeated_spaces_in_titles() {
-        assert_eq!(
-            collapse_whitespace(" Live  news\u{3000} 24h "),
-            "Live news 24h"
-        );
-    }
 
     fn video(title: &str) -> Shown {
         Shown::Video(title.into())

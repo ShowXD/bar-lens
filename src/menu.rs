@@ -404,7 +404,7 @@ pub struct Submenus {
     pub video_places: Vec<MenuItem>,
     /// The last one hides the chart.
     pub chart_places: Vec<MenuItem>,
-    /// The YouTube tabs of the browsers.
+    /// The YouTube and Twitch tabs of the browsers.
     pub tabs: Vec<MenuItem>,
     pub windows: Vec<MenuItem>,
     pub instruments: Vec<MenuItem>,
