@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{E_NOTIMPL, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
@@ -50,6 +50,13 @@ const QUIETER: Key = Key {
     scan_code: 0x150,
 };
 
+/// Twitch had 7 in December 2026. Signed-in users may get others.
+const CONTROLS_BEFORE_MUTE: u32 = 15;
+const TAB: Key = Key {
+    code: 0x09,
+    scan_code: 0x0F,
+};
+
 pub struct Player<'a> {
     browser: HWND,
     pub automation: &'a IUIAutomation,
@@ -64,6 +71,8 @@ enum Site {
     },
     Twitch {
         mute_button: IUIAutomationCondition,
+        /// Around a content label, which replaces the controls when the video starts.
+        label: IUIAutomationCondition,
         /// The slider only exists while the page shows its controls.
         volume: Cell<u8>,
     },
@@ -97,6 +106,7 @@ impl<'a> Player<'a> {
             site: Site::Twitch {
                 // The rest of the name depends on the language.
                 mute_button: contains(automation, UIA_NamePropertyId, "(m)")?,
+                label: contains(automation, UIA_AutomationIdPropertyId, "player-disclosures")?,
                 volume: Cell::new(twitch::START_VOLUME),
             },
         })
@@ -108,9 +118,9 @@ impl<'a> Player<'a> {
 
     /// The visible part of the player, relative to the browser's client area.
     pub fn area(&self) -> Result<Rect> {
-        if let Site::Twitch { mute_button, .. } = &self.site {
+        if self.is_twitch() {
             // The page is there before the player.
-            self.find(mute_button)?;
+            self.twitch_control()?;
         }
         let player = self.area_of(&self.player)?;
         let client = client_area(self.browser)?;
@@ -120,6 +130,17 @@ impl<'a> Player<'a> {
             right: player.right.min(client.right),
             bottom: player.bottom.min(client.bottom),
         })
+    }
+
+    /// An element that is only there with the player.
+    fn twitch_control(&self) -> Result<IUIAutomationElement> {
+        let Site::Twitch {
+            mute_button, label, ..
+        } = &self.site
+        else {
+            return Err(E_NOTIMPL.into());
+        };
+        self.find(mute_button).or_else(|_| self.find(label))
     }
 
     /// Presses the button for it, and returns whether the video already was there.
@@ -156,6 +177,7 @@ impl<'a> Player<'a> {
         if let Site::Twitch {
             mute_button,
             volume,
+            ..
         } = &self.site
         {
             return self.with_twitch_slider(mute_button, volume, |_| {
@@ -174,9 +196,26 @@ impl<'a> Player<'a> {
         change: impl FnOnce(&IUIAutomationRangeValuePattern) -> Result<()>,
     ) -> Result<()> {
         self.borrow_focus(|| {
+            // The keys only reach the page when something on it has the focus.
+            // SAFETY: The element belongs to this thread.
+            unsafe { self.twitch_control()?.SetFocus() }?;
+            let mut steps = 0;
+            let button = loop {
+                match self.find(mute_button) {
+                    // A content label hides the controls from UI Automation until one of them has
+                    // the focus, which they then keep.
+                    Err(_) if steps < CONTROLS_BEFORE_MUTE => {
+                        steps += 1;
+                        self.post(WM_KEYDOWN, TAB)?;
+                        self.post(WM_KEYUP, TAB)?;
+                        std::thread::sleep(FOCUS_DURATION);
+                    }
+                    button => break button?,
+                }
+            };
             // The focus on one of its controls makes the page show all of them.
             // SAFETY: The element belongs to this thread.
-            unsafe { self.find(mute_button)?.SetFocus() }?;
+            unsafe { button.SetFocus() }?;
             let start = Instant::now();
             let slider = loop {
                 match self.slider() {
@@ -199,6 +238,7 @@ impl<'a> Player<'a> {
         if let Site::Twitch {
             mute_button,
             volume: known,
+            ..
         } = &self.site
         {
             return self.with_twitch_slider(mute_button, known, |slider| {
