@@ -240,13 +240,7 @@ impl Renderer {
         };
 
         // The chart is drawn on top of the texts.
-        let (second, size) = match (&card.price, &card.change) {
-            (None, _) => ("—".into(), 13.0),
-            (Some(price), None) => (price.clone(), 13.0),
-            (Some(_), Some(change)) if !appearance.is_hovered => (change.clone(), 13.0),
-            // Smaller, because both have to fit into the narrowest widget.
-            (Some(price), Some(change)) => (format!("{price} {change}"), 10.0),
-        };
+        let (first, second) = card.texts(appearance.is_hovered);
         let text_opacity = if appearance.is_hovered {
             1.0
         } else {
@@ -254,8 +248,8 @@ impl Renderer {
         };
         let middle = height / 2.0;
         for (text, size, color, top) in [
-            (&card.name, 11.0, colors.neutral, middle - TEXT_LINE_HEIGHT),
-            (&second, size, color_of(card.trend), middle),
+            (first, 11.0, colors.neutral, middle - TEXT_LINE_HEIGHT),
+            (second, 13.0, color_of(card.trend), middle),
         ] {
             let area = D2D_RECT_F {
                 left: 0.0,
@@ -446,7 +440,8 @@ mod tests {
             trend,
         };
         let open = Card {
-            name: "加權指數".into(),
+            name: "台積電".into(),
+            code: "2330".into(),
             price: Some("10,084.00".into()),
             change: Some("▲ 0.84%".into()),
             trend: Trend::Up,
