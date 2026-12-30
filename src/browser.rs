@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, E_FAIL, E_INVALIDARG, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
 };
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetWindowThreadProcessId, LSFW_LOCK, LSFW_UNLOCK, LockSetForegroundWindow,
     PostMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW,
@@ -74,6 +75,18 @@ impl Job {
             AssignProcessToJobObject(job.0, HANDLE(process.as_raw_handle()))?;
             Ok(job)
         }
+    }
+
+    fn has(&self, process_id: u32) -> Result<bool> {
+        let mut is_inside = false.into();
+        // SAFETY: The handle is closed once, and `is_inside` is a valid output pointer.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id)?;
+            let outcome = IsProcessInJob(process, Some(self.0), &mut is_inside);
+            let _ = CloseHandle(process);
+            outcome?;
+        }
+        Ok(is_inside.as_bool())
     }
 }
 
@@ -175,6 +188,13 @@ impl Browser {
 
     pub fn is_open(&self) -> bool {
         window::is_open(self.window)
+    }
+
+    /// Whether the process is a part of this browser. Processes that BarLens may not ask about
+    /// belong to others.
+    pub fn contains(&self, process_id: u32) -> bool {
+        let job = self.job.as_ref();
+        job.is_some_and(|job| job.has(process_id).unwrap_or(false))
     }
 }
 

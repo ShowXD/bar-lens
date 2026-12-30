@@ -31,6 +31,7 @@ mod render;
 mod season;
 mod sessions;
 mod sites;
+mod sound;
 mod tabs;
 mod taskbar;
 mod tray;

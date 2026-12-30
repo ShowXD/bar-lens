@@ -18,6 +18,7 @@ use crate::layout::Rect;
 use crate::media::{MediaControl, MediaSession};
 use crate::platform::post;
 use crate::player::Player;
+use crate::sound::BrowserSound;
 use crate::tabs::TabId;
 use crate::window;
 use crate::{anigamer, sites, twitch};
@@ -282,7 +283,8 @@ fn show(
     let mut has_played = false;
     let mut is_at_live_edge = false;
     let mut has_sound = false;
-    let mut volume = None;
+    let mut sound = (!browser.is_muted).then(|| BrowserSound::new(browser, media));
+    let mut page_volume = None;
     let mut last_controls = None;
     let mut is_mute_checked = false;
     let mut playing_since = None;
@@ -313,22 +315,31 @@ fn show(
                 // The button is missing until the page has loaded.
                 is_at_live_edge = player.go_to_live_edge().unwrap_or(false);
             }
-            volume = player.volume().ok().filter(|_| !browser.is_muted);
+            page_volume = player.volume().ok();
             // YouTube remembers that the last video was muted. A video that starts without sound
             // is missing from Windows' media controls, so BarLens could not control it.
-            if !has_sound && let Some(current) = volume {
+            if !has_sound
+                && !browser.is_muted
+                && let Some(current) = page_volume
+            {
                 has_sound = true;
                 if current == 0 {
                     if let Err(error) = player.toggle_mute() {
                         eprintln!("cannot turn the sound on: {error}");
                     }
-                    volume = None;
+                    page_volume = None;
                     last_search = None;
                 }
             }
         }
         // Errors are expected while a page loads.
         let page = player.anigamer_page().ok().flatten();
+        if let Some(sound) = &mut sound {
+            sound.set_ad(page.is_some_and(|page| page.is_ad));
+            if let Err(error) = sound.update() {
+                eprintln!("cannot adjust the volume: {error}");
+            }
+        }
         if let Some(page) = page {
             if page.prompt.is_some() {
                 last_prompt = Instant::now();
@@ -405,7 +416,9 @@ fn show(
             let controls = VideoControls {
                 is_playing: state.is_some_and(|state| state.is_playing),
                 has_sound: !browser.is_muted,
-                volume,
+                volume: sound
+                    .as_ref()
+                    .map(|sound| sound.volume(page_volume.unwrap_or(100))),
                 progress: state
                     // The user has to watch the ads as the site shows them.
                     .filter(|state| !state.is_live() && !page.is_some_and(|page| page.is_ad))
@@ -419,8 +432,34 @@ fn show(
         }
         match commands.recv_timeout(STEP_INTERVAL) {
             Ok(command) => {
-                if let Err(error) = execute(command, player, relation, media) {
-                    eprintln!("cannot control the video: {error}");
+                let mut next = Some(command);
+                let mut needs_page = false;
+                // The wheel sends many at once.
+                while let Some(command) = next {
+                    let outcome = match (command, &mut sound) {
+                        (VideoCommand::SetVolume(volume), Some(sound)) => {
+                            let outcome = sound.set_volume(volume);
+                            needs_page |= player.needs_loudest();
+                            outcome.and_then(|()| player.set_loudest())
+                        }
+                        // Nothing else turns on the sound of the page.
+                        (VideoCommand::ToggleMute, Some(_)) if page_volume == Some(0) => {
+                            needs_page = true;
+                            player.toggle_mute()
+                        }
+                        (VideoCommand::ToggleMute, Some(sound)) => sound.toggle_mute(),
+                        _ => {
+                            needs_page = true;
+                            execute(command, player, relation, media)
+                        }
+                    };
+                    if let Err(error) = outcome {
+                        eprintln!("cannot control the video: {error}");
+                    }
+                    next = commands.try_recv().ok();
+                }
+                if !needs_page {
+                    continue;
                 }
                 // The page needs a moment before it reports the new state. Not `pause`, which would
                 // lose the next command.
@@ -454,8 +493,8 @@ fn execute(
                 .ok_or_else(|| Error::new(E_FAIL, "nothing is playing"))?;
             session.set_playing(!session.state()?.is_playing)
         }
-        VideoCommand::ToggleMute => player.toggle_mute(),
-        VideoCommand::SetVolume(volume) => player.set_volume(volume),
+        // The user's browser plays the sound of a followed video.
+        VideoCommand::ToggleMute | VideoCommand::SetVolume(_) => Ok(()),
         VideoCommand::Answer(prompt) => player.answer(prompt),
         VideoCommand::Seek(progress) => {
             let session = controlled_session(relation, media)?

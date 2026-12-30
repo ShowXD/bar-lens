@@ -13,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, Result, w};
 
 use crate::anigamer::Prompt;
-use crate::control_bar::{self, Control};
+use crate::control_bar::{self, Control, Style};
 use crate::host::WidgetHost;
 use crate::layout::{Rect, to_pixels};
 use crate::platform::{post, start_timer};
@@ -24,6 +24,8 @@ use crate::window::{self, Window, client_area, to_rect, window_rect};
 
 /// Lets the notice below the last picture of a minimized window show through.
 const MINIMIZED_OPACITY: u8 = 90;
+/// Lets the buttons below the small picture show through.
+const HOVERED_OPACITY: u8 = 90;
 
 const OVERLAY_CLASS: PCWSTR = w!("BarLensVideo");
 /// Posted to the overlay window. The message loop handles them, like those of the controller.
@@ -101,6 +103,7 @@ pub struct OverlayHost {
     /// The last client area of a previewed window. Minimized windows have none.
     window_area: RECT,
     is_expanded: bool,
+    is_hovered: bool,
     controls: Option<VideoControls>,
     dpi: u32,
 }
@@ -116,6 +119,7 @@ impl OverlayHost {
             source,
             window_area: RECT::default(),
             is_expanded: false,
+            is_hovered: false,
             controls: None,
             dpi: USER_DEFAULT_SCREEN_DPI,
         })
@@ -154,16 +158,38 @@ impl OverlayHost {
     fn show_video(&self, video: VideoSource) -> Result<()> {
         preview::hide_notice();
         let mut shape = client_area(self.window.0)?;
-        if self.is_expanded || self.prompt().is_some() {
-            control_bar::show(self.window.0, self.controls, self.is_expanded, self.dpi);
-            shape.bottom -= self.bar_height() + self.prompt_height();
+        let style = if self.is_expanded {
+            Some(Style::Expanded)
+        } else if self.prompt().is_some() {
+            Some(Style::Prompt)
         } else {
-            control_bar::hide();
+            self.has_small_buttons().then_some(Style::Small)
+        };
+        match style {
+            Some(style) => control_bar::show(self.window.0, self.controls, style, self.dpi),
+            None => control_bar::hide(),
         }
+        shape.bottom -= self.bar_height() + self.prompt_height();
         let Some(thumbnail) = &self.thumbnail else {
             return Ok(());
         };
-        thumbnail.show(shape, Some(cut_to_shape(video.area, shape)), u8::MAX)
+        let opacity = if style == Some(Style::Small) {
+            HOVERED_OPACITY
+        } else {
+            u8::MAX
+        };
+        thumbnail.show(shape, Some(cut_to_shape(video.area, shape)), opacity)
+    }
+
+    /// The prompt needs the whole picture for its clicks.
+    fn has_small_buttons(&self) -> bool {
+        self.is_hovered && !self.is_expanded && self.controls.is_some() && self.prompt().is_none()
+    }
+
+    /// Looks for the pointer, and returns whether it has come or gone.
+    pub fn follow_pointer(&mut self) -> bool {
+        let is_hovered = window::is_below_pointer(self.window.0);
+        std::mem::replace(&mut self.is_hovered, is_hovered) != is_hovered
     }
 
     fn show_window(&mut self, source: WindowSource) -> Result<()> {
@@ -207,7 +233,12 @@ impl OverlayHost {
         let (x, y) = (lparam.0 as i16, (lparam.0 >> 16) as i16);
         let client = client_area(self.window.0).ok()?;
         if self.is_expanded && i32::from(y) >= client.bottom - self.bar_height() {
-            return control_bar::control_at(client, self.controls, self.dpi, x.into(), y.into());
+            let control =
+                control_bar::control_at(client, self.controls, self.dpi, x.into(), y.into());
+            if control == Some(Control::ToggleSize) {
+                self.is_expanded = false;
+            }
+            return control;
         }
         // Without the controls, the prompt is too small to be the only place to click on.
         if let Some(prompt) = self.prompt()
@@ -215,6 +246,12 @@ impl OverlayHost {
                 || i32::from(y) >= client.bottom - self.bar_height() - self.prompt_height())
         {
             return Some(Control::Prompt(prompt));
+        }
+        if self.browser().is_some() && self.has_small_buttons() {
+            let control = control_bar::small_control_at(client, self.controls, x.into());
+            if control != Some(Control::ToggleSize) {
+                return control;
+            }
         }
         self.is_expanded = !self.is_expanded;
         None

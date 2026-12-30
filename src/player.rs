@@ -46,13 +46,9 @@ const LOUDER: Key = Key {
     code: 0x26,
     scan_code: 0x148,
 };
-const QUIETER: Key = Key {
-    code: 0x28,
-    scan_code: 0x150,
-};
 
 /// How much one key press changes the volume on 動畫瘋, in percent.
-const ANIGAMER_VOLUME_STEP: u8 = 10;
+const ANIGAMER_VOLUME_STEP: i32 = 10;
 
 /// Twitch had 7 in December 2026. Signed-in users may get others.
 const CONTROLS_BEFORE_MUTE: u32 = 15;
@@ -66,6 +62,9 @@ pub struct Player<'a> {
     pub automation: &'a IUIAutomation,
     player: IUIAutomationCondition,
     volume_slider: IUIAutomationCondition,
+    /// Only set after the user has changed the volume, because it takes the keyboard focus for a
+    /// moment.
+    is_loudest: Cell<bool>,
     site: Site,
 }
 
@@ -89,9 +88,6 @@ struct AniGamer {
     next_episode: IUIAutomationCondition,
     close_google_ad: IUIAutomationCondition,
     google_countdown: IUIAutomationCondition,
-    /// The page does not tell the volume, so this is a guess until BarLens has set it. Setting it
-    /// at the start would take the keyboard focus from what the user is doing by then.
-    volume: Cell<u8>,
     is_muted: Cell<bool>,
     /// The page ignores the keys for the volume during ads, and scrolls instead.
     is_ad: Cell<bool>,
@@ -112,6 +108,7 @@ impl<'a> Player<'a> {
             automation,
             player: has_class(automation, "html5-video-player")?,
             volume_slider: has_class(automation, "ytp-volume-panel")?,
+            is_loudest: Cell::new(false),
             site: Site::YouTube {
                 live_button: has_class(automation, "ytp-live-badge")?,
             },
@@ -130,6 +127,7 @@ impl<'a> Player<'a> {
                 UIA_AutomationIdPropertyId,
                 "player-volume-slider",
             )?,
+            is_loudest: Cell::new(false),
             site: Site::Twitch {
                 // The rest of the name depends on the language.
                 mute_button: contains(automation, UIA_NamePropertyId, "(m)")?,
@@ -147,6 +145,7 @@ impl<'a> Player<'a> {
             player: has_class(automation, "video-js")?,
             // UI Automation never gets to see this one.
             volume_slider: has_class(automation, "vjs-volume-bar")?,
+            is_loudest: Cell::new(false),
             site: Site::AniGamer(Box::new(AniGamer {
                 agree: has_class(automation, "choose-btn-agree")?,
                 // The site adds the second class once it allows to skip the ad.
@@ -154,7 +153,6 @@ impl<'a> Player<'a> {
                 next_episode: element("nextEpisode")?,
                 close_google_ad: element("dismiss-button")?,
                 google_countdown: element("count-down-container")?,
-                volume: Cell::new(twitch::START_VOLUME),
                 is_muted: Cell::new(false),
                 is_ad: Cell::new(false),
             })),
@@ -265,14 +263,9 @@ impl<'a> Player<'a> {
             return Ok(volume.get());
         }
         if let Site::AniGamer(site) = &self.site {
-            if site.is_ad.get() {
-                return Err(E_NOTIMPL.into());
-            }
-            return Ok(if site.is_muted.get() {
-                0
-            } else {
-                site.volume.get()
-            });
+            // The page does not tell its volume, and ads have their own.
+            let is_silent = site.is_muted.get() && !site.is_ad.get();
+            return Ok(if is_silent { 0 } else { 100 });
         }
         volume_of(&self.slider()?)
     }
@@ -353,42 +346,50 @@ impl<'a> Player<'a> {
         })
     }
 
-    /// Reaches `volume` in the steps of the player. Mutes it instead of setting 0, because
-    /// `volume` could not tell the two apart.
-    pub fn set_volume(&self, volume: u8) -> Result<()> {
-        if let Site::Twitch {
-            mute_button,
-            volume: known,
-            ..
-        } = &self.site
-        {
-            return self.with_twitch_slider(mute_button, known, |slider| {
-                // The slider reports percent, but it takes a fraction.
-                // SAFETY: The interface belongs to this thread.
-                unsafe { slider.SetValue(f64::from(volume) / 100.0) }
-            });
-        }
-        let is_silent = i32::from(volume) < VOLUME_STEP;
-        if is_silent != (self.volume()? == 0) {
-            self.toggle_mute()?;
-        }
-        if is_silent {
+    /// Whether the page still limits the volume that Windows applies to the browser.
+    pub fn needs_loudest(&self) -> bool {
+        !self.is_loudest.get()
+    }
+
+    /// Sets the player to its full volume once.
+    pub fn set_loudest(&self) -> Result<()> {
+        if self.is_loudest.get() {
             return Ok(());
         }
-        if let Site::AniGamer(site) = &self.site {
-            let steps = (volume + ANIGAMER_VOLUME_STEP / 2) / ANIGAMER_VOLUME_STEP;
-            // From the lowest volume, because the current one may be a guess.
-            self.type_keys(QUIETER, (100 / ANIGAMER_VOLUME_STEP).into())?;
-            self.type_keys(LOUDER, steps.into())?;
-            site.volume.set(steps * ANIGAMER_VOLUME_STEP);
-            return Ok(());
+        match &self.site {
+            Site::Twitch {
+                mute_button,
+                volume,
+                ..
+            } => {
+                self.with_twitch_slider(mute_button, volume, |slider| {
+                    // The slider reports percent, but it takes a fraction.
+                    // SAFETY: The interface belongs to this thread.
+                    unsafe { slider.SetValue(1.0) }
+                })?;
+            }
+            Site::AniGamer(site) => {
+                // The next change of the volume tries again.
+                if site.is_ad.get() {
+                    return Ok(());
+                }
+                if site.is_muted.get() {
+                    self.toggle_mute()?;
+                }
+                self.type_keys(LOUDER, 100 / ANIGAMER_VOLUME_STEP)?;
+            }
+            Site::YouTube { .. } => {
+                if self.volume()? == 0 {
+                    self.toggle_mute()?;
+                }
+                let missing = 100 - i32::from(self.volume()?);
+                if missing > 0 {
+                    self.type_keys(LOUDER, (missing + VOLUME_STEP - 1) / VOLUME_STEP)?;
+                }
+            }
         }
-        let difference = i32::from(volume) - i32::from(self.volume()?);
-        let steps = (f64::from(difference) / f64::from(VOLUME_STEP)).round() as i32;
-        if steps == 0 {
-            return Ok(());
-        }
-        self.type_keys(if steps > 0 { LOUDER } else { QUIETER }, steps.abs())
+        self.is_loudest.set(true);
+        Ok(())
     }
 
     /// The player only reacts to keys while its window has the keyboard focus, so it gets the
