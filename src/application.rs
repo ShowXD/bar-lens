@@ -439,7 +439,7 @@ impl Application {
             Some(Control::Progress(progress)) => self.control_video(VideoCommand::Seek(progress)),
             Some(Control::Prompt(prompt)) => self.control_video(VideoCommand::Answer(prompt)),
             Some(Control::Close) => self.close_video(),
-            Some(Control::Expand) | None => self.refresh_overlay(),
+            Some(Control::ToggleSize) | None => self.refresh_overlay(),
         }
     }
 

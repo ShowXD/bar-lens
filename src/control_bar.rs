@@ -36,6 +36,7 @@ const SOUND: &str = "\u{E767}";
 const MUTED: &str = "\u{E74F}";
 const CLOSE: &str = "\u{E8BB}";
 const EXPAND: &str = "\u{E740}";
+const SHRINK: &str = "\u{E73F}";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
@@ -45,7 +46,7 @@ pub enum Control {
     /// In thousandths of the video.
     Progress(u16),
     Prompt(Prompt),
-    Expand,
+    ToggleSize,
     Close,
 }
 
@@ -98,6 +99,7 @@ struct Layout {
     sound: Option<Sound>,
     /// Missing for live streams.
     progress: Option<Rect>,
+    shrink: Rect,
     close: Rect,
 }
 
@@ -129,7 +131,8 @@ impl Layout {
             sound,
             progress: controls
                 .and_then(|controls| controls.progress)
-                .map(|_| area(left, width - button - margin - left)),
+                .map(|_| area(left, width - 2 * button - margin - left)),
+            shrink: area(width - 2 * button, button),
             close: area(width - button, button),
         }
     }
@@ -152,6 +155,8 @@ impl Layout {
             && is_over(progress)
         {
             Some(Control::Progress(share(progress, x, 1000) as u16))
+        } else if is_over(&self.shrink) {
+            Some(Control::ToggleSize)
         } else if is_over(&self.close) {
             Some(Control::Close)
         } else {
@@ -162,7 +167,7 @@ impl Layout {
 
 /// The buttons on the small picture, which all have the same size.
 fn small_buttons(client: RECT, controls: Option<VideoControls>) -> Vec<(Control, Rect)> {
-    let mut buttons = vec![Control::Playing, Control::Mute, Control::Expand];
+    let mut buttons = vec![Control::Playing, Control::Mute, Control::ToggleSize];
     if controls.is_some_and(|controls| !controls.has_sound) {
         buttons.remove(1);
     }
@@ -315,8 +320,12 @@ fn draw(canvas: HDC, window: HWND, bar: Bar) -> Result<()> {
             volume.is_some(),
         )
     });
+    let shrink = (SHRINK, layout.shrink, true);
     let close = (CLOSE, layout.close, true);
-    for (glyph, area, is_enabled) in [Some(playing), mute, Some(close)].into_iter().flatten() {
+    for (glyph, area, is_enabled) in [Some(playing), mute, Some(shrink), Some(close)]
+        .into_iter()
+        .flatten()
+    {
         draw_text(canvas, area, font, height, color(is_enabled), glyph);
     }
     Ok(())
@@ -395,6 +404,7 @@ mod tests {
     fn finds_the_control_under_the_pointer() {
         assert_eq!(at(true, Some(0), 10, 290), Some(Control::Playing));
         assert_eq!(at(true, Some(0), 50, 290), Some(Control::Mute));
+        assert_eq!(at(true, Some(0), 400, 290), Some(Control::ToggleSize));
         assert_eq!(at(true, Some(0), 470, 290), Some(Control::Close));
         assert_eq!(at(true, Some(0), 175, 290), None);
         assert_eq!(at(true, Some(0), 10, 269), None);
@@ -405,7 +415,7 @@ mod tests {
         assert_eq!(at(true, Some(0), 88, 290), Some(Control::Volume(0)));
         assert_eq!(at(true, Some(0), 167, 290), Some(Control::Volume(100)));
         assert_eq!(at(true, Some(0), 184, 290), Some(Control::Progress(0)));
-        assert_eq!(at(true, Some(0), 419, 290), Some(Control::Progress(1000)));
+        assert_eq!(at(true, Some(0), 375, 290), Some(Control::Progress(1000)));
     }
 
     #[test]
@@ -426,9 +436,9 @@ mod tests {
         let at = |has_sound, x| small_control_at(client, Some(controls(has_sound)), x);
         assert_eq!(at(true, 0), Some(Control::Playing));
         assert_eq!(at(true, 42), Some(Control::Mute));
-        assert_eq!(at(true, 84), Some(Control::Expand));
+        assert_eq!(at(true, 84), Some(Control::ToggleSize));
         assert_eq!(at(false, 41), Some(Control::Playing));
-        assert_eq!(at(false, 42), Some(Control::Expand));
+        assert_eq!(at(false, 42), Some(Control::ToggleSize));
     }
 
     #[test]

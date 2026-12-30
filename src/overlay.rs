@@ -233,7 +233,12 @@ impl OverlayHost {
         let (x, y) = (lparam.0 as i16, (lparam.0 >> 16) as i16);
         let client = client_area(self.window.0).ok()?;
         if self.is_expanded && i32::from(y) >= client.bottom - self.bar_height() {
-            return control_bar::control_at(client, self.controls, self.dpi, x.into(), y.into());
+            let control =
+                control_bar::control_at(client, self.controls, self.dpi, x.into(), y.into());
+            if control == Some(Control::ToggleSize) {
+                self.is_expanded = false;
+            }
+            return control;
         }
         // Without the controls, the prompt is too small to be the only place to click on.
         if let Some(prompt) = self.prompt()
@@ -244,7 +249,7 @@ impl OverlayHost {
         }
         if self.browser().is_some() && self.has_small_buttons() {
             let control = control_bar::small_control_at(client, self.controls, x.into());
-            if control != Some(Control::Expand) {
+            if control != Some(Control::ToggleSize) {
                 return control;
             }
         }
