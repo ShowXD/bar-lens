@@ -3,9 +3,12 @@
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, E_FAIL, E_INVALIDARG, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, E_ABORT, E_FAIL, E_INVALIDARG, HANDLE, HWND, LPARAM, WPARAM,
+};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -120,7 +123,7 @@ impl Browser {
         if !wait_until_unused(profile, wait)? {
             return Err(Error::new(
                 E_FAIL,
-                "影片瀏覽器的設定視窗還開著。請先關閉它，再播放影片。",
+                "影片瀏覽器的設定視窗還開著，請先關閉它。",
             ));
         }
         let mut command = self::command(executable, profile);
@@ -264,6 +267,20 @@ pub fn wait_until_unused(profile: &Path, wait: &impl Fn(Duration) -> Result<()>)
         wait(Duration::from_millis(50))?;
     }
     Ok(true)
+}
+
+/// Waits for `duration` and fails with `E_ABORT` when the other end of `messages` is gone.
+pub fn pause<T>(messages: &Receiver<T>, duration: Duration) -> Result<()> {
+    match messages.recv_timeout(duration) {
+        // Messages make no sense before the browser is ready.
+        Ok(_) | Err(RecvTimeoutError::Timeout) => Ok(()),
+        Err(RecvTimeoutError::Disconnected) => Err(E_ABORT.into()),
+    }
+}
+
+/// Brave, or Edge when Brave is not installed.
+pub fn find_default() -> Result<PathBuf> {
+    find("brave").or_else(|_| find("edge"))
 }
 
 pub fn find(name: &str) -> Result<PathBuf> {

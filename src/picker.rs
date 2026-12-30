@@ -5,8 +5,9 @@ use std::cell::RefCell;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, EndPaint, GetMonitorInfoW, HDC,
-    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PAINTSTRUCT,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DT_CENTER, DT_END_ELLIPSIS,
+    DT_LEFT, DT_RIGHT, DeleteDC, DeleteObject, EndPaint, GetMonitorInfoW, HDC, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PAINTSTRUCT, SRCCOPY, SelectObject,
 };
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -63,13 +64,15 @@ const DOWN_KEY: usize = 0x28;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Category {
     Season,
+    History,
     Tabs,
     Windows,
 }
 
 /// In the order of `Category`.
-const CATEGORIES: [(Category, &str); 3] = [
+const CATEGORIES: [(Category, &str); 4] = [
     (Category::Season, "本季新番"),
+    (Category::History, "觀看紀錄"),
     (Category::Tabs, "跟隨瀏覽器分頁"),
     (Category::Windows, "預覽視窗"),
 ];
@@ -78,6 +81,8 @@ const CATEGORIES: [(Category, &str); 3] = [
 pub enum Choice {
     /// The link to an episode.
     Episode(String),
+    /// Leaves the window open.
+    ReadHistory,
     Tab(TabId),
     Window(WindowSource),
 }
@@ -487,15 +492,29 @@ fn repaint(window: HWND) {
     let _ = unsafe { InvalidateRect(Some(window), None, false) };
 }
 
+/// Draws in memory first, because the user would see a window that is only half drawn.
 fn paint(window: HWND) {
     let mut paint = PAINTSTRUCT::default();
-    // SAFETY: Called for WM_PAINT on the window's thread; `paint` outlives the pair of calls.
+    // SAFETY: Called for WM_PAINT on the window's thread; `paint` outlives the pair of calls. The
+    // bitmap is deselected before both it and its canvas are deleted once.
     unsafe {
         let canvas = BeginPaint(window, &mut paint);
         match client_area(window) {
             Ok(client) => VIEW.with_borrow(|view| {
                 if let Some(view) = view {
-                    view.draw(canvas, to_rect(client), GetDpiForWindow(window));
+                    let (width, height) = (client.right, client.bottom);
+                    let memory = CreateCompatibleDC(Some(canvas));
+                    let bitmap = CreateCompatibleBitmap(canvas, width, height);
+                    let previous = SelectObject(memory, bitmap.into());
+                    view.draw(memory, to_rect(client), GetDpiForWindow(window));
+                    if let Err(error) =
+                        BitBlt(canvas, 0, 0, width, height, Some(memory), 0, 0, SRCCOPY)
+                    {
+                        eprintln!("cannot show the choices: {error}");
+                    }
+                    SelectObject(memory, previous);
+                    let _ = DeleteObject(bitmap.into());
+                    let _ = DeleteDC(memory);
                 }
             }),
             Err(error) => eprintln!("cannot draw the choices: {error}"),
@@ -621,7 +640,7 @@ mod tests {
     fn finds_what_is_below_the_pointer() {
         let mut view = view(12);
         let row = |row: i32| HEADER_HEIGHT_DIP + row * ROW_HEIGHT_DIP + 1;
-        let categories = [0, CATEGORY_WIDTH_DIP, 3 * CATEGORY_WIDTH_DIP];
+        let categories = [0, CATEGORY_WIDTH_DIP, 4 * CATEGORY_WIDTH_DIP];
         assert_eq!(
             categories.map(|x| view.target_at(x, 0, 96)),
             [Some(Target::Category(0)), Some(Target::Category(1)), None]

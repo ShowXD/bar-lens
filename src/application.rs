@@ -16,6 +16,7 @@ use crate::autostart;
 use crate::chart::Card;
 use crate::control_bar::Control;
 use crate::fugle::Fugle;
+use crate::history::HistoryReader;
 use crate::holidays;
 use crate::host::{self, EmbeddedHost, WidgetHost};
 use crate::layout::Rect;
@@ -53,6 +54,7 @@ const QUOTES_CHANGED: u32 = WM_APP + 7;
 const AUTOSTART_FAILED: u32 = WM_APP + 8;
 const TABS_LISTED: u32 = WM_APP + 9;
 const SEASON_CHANGED: u32 = WM_APP + 10;
+const HISTORY_READ: u32 = WM_APP + 11;
 
 const INSTRUMENT_SETTING: &str = "Instrument";
 /// In percent.
@@ -95,6 +97,8 @@ struct Application {
     /// Where the tabs for the picker arrive.
     tabs: Option<Receiver<Entries>>,
     season: Season,
+    // Its drop waits for the browser as well.
+    history: Option<HistoryReader>,
     /// `None` until the video plays.
     controls: Option<VideoControls>,
 }
@@ -346,9 +350,13 @@ impl Application {
             _ => None,
         };
         self.controls = None;
-        let mut previous = self.video.take();
-        if let Some(video) = &mut previous {
+        // Both use the browser of BarLens. The next video waits for them.
+        let mut previous = (self.video.take(), self.history.take());
+        if let Some(video) = &mut previous.0 {
             video.stop();
+        }
+        if let Some(history) = &mut previous.1 {
+            history.stop();
         }
         let request = VideoRequest {
             choice,
@@ -547,7 +555,10 @@ impl Application {
     fn open_picker(&mut self, category: Option<Category>) {
         if self.picker.is_none() {
             match Picker::open() {
-                Ok(picker) => self.picker = Some(picker),
+                Ok(picker) => {
+                    self.picker = Some(picker);
+                    self.offer_history("讀取動畫瘋帳號的觀看紀錄（約 10 秒）".into());
+                }
                 Err(error) => {
                     eprintln!("cannot show the choices: {error}");
                     self.tray.show_error("無法選擇影片", &error.message());
@@ -604,15 +615,58 @@ impl Application {
 
     fn list_season(&mut self) {
         if let Some(picker) = &self.picker {
-            let entry = |episode: &Episode| Entry {
-                text: episode.text.clone(),
-                detail: episode.detail.clone(),
-                is_current: false,
-                choice: Choice::Episode(episode.link.clone()),
-            };
             let episodes = self.season.episodes();
-            let entries = episodes.map(|episodes| episodes.iter().map(entry).collect());
+            let entries = episodes.map(|episodes| episodes.iter().map(episode_entry).collect());
             picker.set_entries(Category::Season, entries);
+        }
+    }
+
+    /// Shows nothing but an entry that reads the history.
+    fn offer_history(&self, text: String) {
+        if let Some(picker) = &self.picker {
+            let entry = Entry {
+                text,
+                detail: String::new(),
+                is_current: false,
+                choice: Choice::ReadHistory,
+            };
+            picker.set_entries(Category::History, Ok(vec![entry]));
+        }
+    }
+
+    fn read_history(&mut self) {
+        if matches!(&self.video, Some(video) if !video.is_stopping()) {
+            self.offer_history("影片播放中無法讀取，請先關閉影片。按這裡重試".into());
+            return;
+        }
+        let previous = self.history.take();
+        self.history = Some(HistoryReader::start(
+            previous,
+            self.controller,
+            HISTORY_READ,
+        ));
+        if let Some(picker) = &self.picker {
+            picker.set_entries(Category::History, Err("讀取中…"));
+        }
+    }
+
+    fn list_history(&mut self) {
+        let Some(outcome) = self.history.as_ref().and_then(HistoryReader::outcome) else {
+            return;
+        };
+        // The worker has nothing left to do, so dropping it does not block.
+        self.history = None;
+        match outcome {
+            Ok(episodes) => {
+                if let Some(picker) = &self.picker {
+                    let entries = episodes.iter().map(episode_entry).collect();
+                    picker.set_entries(Category::History, Ok(entries));
+                }
+            }
+            Err(error) => {
+                eprintln!("cannot read the history: {error}");
+                self.offer_history(format!("{}按這裡重試", error.message()));
+            }
         }
     }
 
@@ -629,12 +683,21 @@ impl Application {
         }
     }
 
-    /// Closes the window with the choices and follows the one of the user, if there is one.
     fn close_picker(&mut self) {
-        let Some(picker) = self.picker.take() else {
+        self.picker = None;
+        if let Some(history) = &mut self.history {
+            history.stop();
+        }
+    }
+
+    fn follow_choice(&mut self) {
+        let choice = self.picker.as_ref().and_then(Picker::take_choice);
+        if choice == Some(Choice::ReadHistory) {
+            self.read_history();
             return;
-        };
-        match picker.take_choice() {
+        }
+        self.close_picker();
+        match choice {
             Some(Choice::Episode(link)) => self.play_video(VideoChoice::Link(link)),
             Some(Choice::Tab(tab)) if self.followed.as_ref() != Some(&tab) => {
                 self.play_video(VideoChoice::Follow(tab));
@@ -714,6 +777,7 @@ impl Application {
     /// Makes up for the messages that got lost while Windows ran a message loop of its own.
     fn catch_up(&mut self) {
         self.list_tabs();
+        self.list_history();
         self.remeasure();
         self.update_video();
         self.update_quotes();
@@ -734,6 +798,15 @@ impl Application {
         self.overlay = None;
         self.followed = None;
         self.controls = None;
+    }
+}
+
+fn episode_entry(episode: &Episode) -> Entry {
+    Entry {
+        text: episode.text.clone(),
+        detail: episode.detail.clone(),
+        is_current: false,
+        choice: Choice::Episode(episode.link.clone()),
     }
 }
 
@@ -811,7 +884,7 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
         calendar: holidays::load(Day::at(now())),
         fugle: Fugle::start(move || post(HWND(window as _), QUOTES_CHANGED)),
         provider: MarketProviderStatus::Unknown,
-        video: video.map(|request| Video::play(request, None, controller.0, VIDEO_CHANGED)),
+        video: video.map(|request| Video::play(request, (), controller.0, VIDEO_CHANGED)),
         overlay: None,
         chart_place: Place::load_chart(),
         video_place: Place::load_video(),
@@ -820,6 +893,7 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
         picker: None,
         tabs: None,
         season: Season::new(controller.0, SEASON_CHANGED),
+        history: None,
         controls: None,
     };
     application.remeasure();
@@ -857,9 +931,9 @@ pub fn run(video: Option<VideoRequest>) -> Result<()> {
             }
             TABS_LISTED if message.hwnd == controller.0 => application.list_tabs(),
             SEASON_CHANGED if message.hwnd == controller.0 => application.list_season(),
-            PICKER_CHOSEN | PICKER_CLOSED if application.is_picker(message.hwnd) => {
-                application.close_picker();
-            }
+            HISTORY_READ if message.hwnd == controller.0 => application.list_history(),
+            PICKER_CHOSEN if application.is_picker(message.hwnd) => application.follow_choice(),
+            PICKER_CLOSED if application.is_picker(message.hwnd) => application.close_picker(),
             PICKER_RELEASED if application.is_picker(message.hwnd) => application.catch_up(),
             AUTOSTART_FAILED if message.hwnd == controller.0 => {
                 application.report_autostart_failure();

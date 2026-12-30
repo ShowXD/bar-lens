@@ -29,9 +29,9 @@ const RELEASE_TIMES: [Range<i64>; 4] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Episode {
     pub link: String,
-    /// The day and the name.
+    /// The name, here after the day.
     pub text: String,
-    /// The number of the episode and its views.
+    /// About the episode, here its number and its views.
     pub detail: String,
 }
 

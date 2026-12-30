@@ -105,11 +105,11 @@ pub struct Video {
 }
 
 impl Video {
-    /// Plays the video after `previous` has closed, and posts `message` to `controller` for every
+    /// Plays the video once dropping `previous` has closed its browser, and posts `message` to `controller` for every
     /// event and when the video ends.
     pub fn play(
         request: VideoRequest,
-        previous: Option<Self>,
+        previous: impl Send + 'static,
         controller: HWND,
         message: u32,
     ) -> Self {
@@ -170,15 +170,6 @@ impl Drop for Video {
     }
 }
 
-/// Waits for `duration` and fails with `E_ABORT` when the video should stop.
-fn pause(commands: &Receiver<VideoCommand>, duration: Duration) -> Result<()> {
-    match commands.recv_timeout(duration) {
-        // Commands make no sense before the video is there.
-        Ok(_) | Err(RecvTimeoutError::Timeout) => Ok(()),
-        Err(RecvTimeoutError::Disconnected) => Err(E_ABORT.into()),
-    }
-}
-
 /// How the video relates to the one in the user's browser.
 enum Relation {
     Independent,
@@ -193,10 +184,10 @@ fn play(
 ) -> Result<()> {
     let executable = match &request.browser {
         Some(name) => browser::find(name)?,
-        None => browser::find("brave").or_else(|_| browser::find("edge"))?,
+        None => browser::find_default()?,
     };
     let profile = browser::profile_of(&executable)?;
-    let wait = |duration| pause(commands, duration);
+    let wait = |duration| browser::pause(commands, duration);
     if matches!(request.choice, VideoChoice::SetUp) {
         // An open window with this profile gets the request, so a used profile is fine here.
         let _ = browser::wait_until_unused(&profile, &wait)?;
